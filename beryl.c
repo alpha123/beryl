@@ -2,7 +2,9 @@
 
 #include "iobuf.c"
 
-typedef enum { EOK, EMEM, EBADTOKEN, EPARSEERROR, EBCTOOLONG, ETOOMANYLOCALS, EREDECL, ETYPERR } Error;
+#include "bealloc.c"
+
+typedef enum { EOK, EMEM, EBADTOKEN, EPARSEERROR, EBCTOOLONG, ETOOMANYLOCALS, ETOOMANYCONST, EREDECL, ETYPERR } Error;
 
 typedef enum {
 	TEOF, TINVALID, TINT, TATOM, TIDENT,
@@ -126,12 +128,14 @@ enum {
         BE_IMMFLOAT_CHECK_SHIFT = 30, BE_IMMFLOAT_CHECK_CONST = 0x2
 };
 
+__attribute__((always_inline))
 BeValue BeFromInt(i32 n)
 {
 	assert(n <= BE_INT_MAX);
 	return BE_TAG_INT | n;
 }
 
+__attribute__((always_inline))
 i32 BeToInt(BeValue v)
 {
 	return v & ~BE_TAG_INT;
@@ -149,12 +153,36 @@ enum { OP_FMT_A, OP_FMT_AK, OP_FMT_ABC, OP_FMT_AC };
 	X(OP_MUL, OP_FMT_ABC) \
 	X(OP_DIV, OP_FMT_ABC)
 
-#define ENUMERATE_OPCODES(opc, _) opc,
-typedef enum { LIST_OPCODES(ENUMERATE_OPCODES) } Opcode;
-#undef ENUMERATE_OPCODES
+typedef enum { LIST_OPCODES(ENUMERATE) } Opcode;
 
 typedef u8 Reg;
 typedef u32 Instr;
+
+typedef struct {
+	u64 rc;
+} BeObj;
+
+typedef struct {
+	BeObj obj;
+	Instr *bc;
+	BeValue constpool[];
+} BeFun;
+
+_Static_assert(sizeof(BeValue) % _Alignof(Instr) == 0);  // bc is placed immediately after constpool above, make sure it is aligned
+
+__attribute__((always_inline))
+BeValue BeFromFun(BeHeap *heap, BeFun *fun)
+{
+	assert((uptr)fun - (uptr)heap <= (u32)-1);
+	assert((uptr)fun % 8 == 0);
+	return ((u32)((uptr)fun - (uptr)heap) >> 3) | BE_TAG_FUN;
+}
+
+__attribute__((always_inline))
+BeFun *BeToFun(BeHeap *heap, BeValue v)
+{
+	return (BeFun *)((uptr)heap + (v << 3));
+}
 
 typedef struct {
 	ssz n;
@@ -163,28 +191,28 @@ typedef struct {
 	Reg r;
 } LocalVar;
 
-enum { BE_MAX_CONST = 256, BE_MAX_LOCAL = 256 };
+enum { BE_MAX_CONST = 256, BE_MAX_LOCAL = 256, BE_FUNSTATE_RESERVE_Z = 64*4096 };
 
 typedef struct FunctionState {
 	BeValue constpool[BE_MAX_CONST];
 	LocalVar locals[BE_MAX_LOCAL];
 	struct FunctionState *parent;
-	//Instr *pc;
-	ix bci;
-	ix bcmax;
+	Instr *pc;
 	i32 nextreg;
 	i32 nlocals;
 	i16 nextconst;
 	i16 scope;
-	//Instr bcbase[];
-	Instr bc[];
+	Instr bcbase[];
 } FunctionState;
+
+_Static_assert((BE_FUNSTATE_RESERVE_Z - offsetof(FunctionState,bcbase)) % 4 == 0);
 
 typedef struct {
 	JumpBuf exh;
 	Token t;
 	ssz n;
 	u8 *s;
+	BeHeap *heap;
 	FunctionState *fs;
 	Error err;
 } CompilerState;
@@ -197,6 +225,9 @@ _Noreturn void Raise(CompilerState *cs, Error err)
 
 i16 PushConstant(CompilerState *cs, BeValue constant)
 {
+	if (cs->fs->nextconst == BE_MAX_CONST) {
+		Raise(cs, ETOOMANYCONST);
+	}
 	i16 idx = cs->fs->nextconst++;
 	cs->fs->constpool[idx] = constant;
 	return idx;
@@ -204,10 +235,15 @@ i16 PushConstant(CompilerState *cs, BeValue constant)
 
 void Emit(CompilerState *cs, Instr inst)
 {
-	if (cs->fs->bci >= cs->fs->bcmax) {
+	if ((uptr)cs->fs->pc == (uptr)cs->fs->bcbase + BE_FUNSTATE_RESERVE_Z) {
 		Raise(cs, EBCTOOLONG);
 	}
-	cs->fs->bc[cs->fs->bci++] = inst;
+	if ((uptr)cs->fs->pc % 4096 == 0) {
+		if (VirtualAlloc(cs->fs->pc, 4096, MEM_COMMIT, PAGE_READWRITE) == NULL) {
+			Raise(cs, EMEM);
+		}
+	}
+	*cs->fs->pc++ = inst;
 }
 
 void EmitAD(CompilerState *cs, Opcode op, Reg a, u16 d)
@@ -346,7 +382,7 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 	if (name.k == VBOUND) {
 		Raise(cs, EREDECL);
 	}
-	FunctionState *fs = VirtualAlloc(NULL, 64 * 4096, MEM_RESERVE, PAGE_NOACCESS);
+	FunctionState *fs = VirtualAlloc(NULL, BE_FUNSTATE_RESERVE_Z, MEM_RESERVE, PAGE_NOACCESS);
 	if (fs == NULL) {
 		Raise(cs, EMEM);
 	}
@@ -354,7 +390,7 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 		Raise(cs, EMEM);
 	}
 	fs->parent = cs->fs;
-	//fs->pc = fs->bcbase = (u8 *)fs + sizeof(FunctionState);
+	fs->pc = fs->bcbase;
 	fs->nextreg = 0;
 	fs->nlocals = 0;
 	fs->nextconst = 0;
@@ -368,8 +404,17 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 		EmitAD(cs, OP_MOVE, 0, r);
 	}
 	Consume(cs, TEND);
-	ValueDesc fun = {.k = VCONST, };
-	return fun;
+	ssz bcoffset = sizeof(BeFun) + fs->nextconst * sizeof(BeValue);
+	ssz bcsize = (ptrdiff)fs->pc - (ptrdiff)fs->bcbase;
+	BeFun *fun = rpmalloc_heap_alloc(cs->heap, bcoffset + bcsize);
+	fun->bc = (Instr *)((u8 *)fun + bcoffset);
+	Copy32(bcsize, fun->bc, fs->bcbase);
+	Copy32(fs->nextconst * sizeof(BeValue), fun->constpool, fs->constpool);
+	cs->fs = fs->parent;
+	VirtualFree(fs, 0, MEM_RELEASE);
+	++fun->obj.rc;
+	i16 ki = PushConstant(cs, BeFromFun(cs->heap, fun));
+	return (ValueDesc){.k = VCONST, .constidx = ki};
 }
 
 ValueDesc ParseParens(CompilerState *cs, Token *_t, i32 dst)
@@ -431,7 +476,7 @@ struct {
 	[TEOF] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
 	[TINT] = {.lbp = 0, .nud = ParseInt, .led = RaiseLedError},
 	[TIDENT] = {.lbp = 0, .nud = ParseIdent, .led = RaiseLedError},
-	//[TFUN] = {.lbp = 0, .nud = ParseFun, .led = RaiseLedError},
+	[TFUN] = {.lbp = 0, .nud = ParseFun, .led = RaiseLedError},
 	[TLPAREN] = {.lbp = MONADIC_BP + 10, .nud = ParseParens, .led = RaiseLedError},
 	[TEQ] = {.lbp = 10, .nud = RaiseNudError, .led = ParseVarDecl},
 	[TASSIGN] = {.lbp = 10, .nud = RaiseNudError, .led = ParseAssignment},
@@ -500,7 +545,6 @@ ValueDesc ParseDyad(CompilerState *cs, Token *t, i32 dst, ValueDesc a)
 
 #undef TEST
 #include "win32/process.h"
-u32 GetLastError(void);
 
 void mainCRTStartup(void)
 {
@@ -513,6 +557,7 @@ void mainCRTStartup(void)
 	FunctionState *fs = (FunctionState *)fsbuf;
 	CompilerState cs = {0};
 	cs.fs = fs;
+	cs.heap = rpmalloc_heap_acquire();
 
 	if (SetJump(cs.exh)) {
 		PutLine(&stdout, "error, ", cs.err);
@@ -523,7 +568,7 @@ void mainCRTStartup(void)
 	PutLine(&stdout, "hello world");
 	DWORD read;
 	if (!ReadFile(GetStdHandle((DWORD)-10), inb, sizeof(inb), &read, NULL)) {
-		PutLine(&stdout, "error ", GetLastError());
+		PutLine(&stdout, "error ", (u32)GetLastError());
 		ExitProcess(1);
 		return;
 	}
@@ -561,7 +606,7 @@ void mainCRTStartup(void)
 	}
 	
 	cs.s = inb; cs.n = read; cs.err = 0;
-	fs->bcmax = 512; fs->nextreg = 0; fs->nlocals = 0; fs->nextconst = 0; fs->scope = 0;
+	fs->pc = fs->bcbase; fs->nextreg = 0; fs->nlocals = 0; fs->nextconst = 0; fs->scope = 0;
 	PutLine(&stdout, "read ", (u32)read, " bytes: ", $S(cs.n,cs.s));
 
 	Advance(&cs);
@@ -575,8 +620,8 @@ void mainCRTStartup(void)
 	Format(&stdout, "\n\n");
 	IoBufFlush(&stdout);
 
-	for (ix i = 0; i < fs->bci; ++i) {
-		Instr inst = fs->bc[i];
+	for (Instr *i = fs->bcbase; i < fs->pc; ++i) {
+		Instr inst = *i;
 		switch (inst & 0xff)
 		{
 		case OP_RETURN: PutLine(&stdout, "RETURN\tr", inst >> 8); break;

@@ -4,7 +4,7 @@
 u32 Hash(ssz n, const char s[n])
 {
 	u32 h = 5381;
-	DO(n, h = h * 33 ^ s[i]);
+	DO(n, h = h * 33 ^ s[i])
 	return h;
 }
 
@@ -27,47 +27,11 @@ void Collides(struct IoBuf *out, ssz n, const char s[n])
 	} else if (n == 3) {
 		u32 h = Hash(2, s);
 		u32 hfull = h * 33 ^ s[2];
-		for (u8 c = 'a'; c <= 'z'; ++c) {
-			if ((h * 33 ^ c) == hfull) {
-				PutLine(out, "collides: ", $S(2,s), $S(1,&c));
-			}
-		}
-		for (u8 c = 'A'; c <= 'Z'; ++c) {
-			if ((h * 33 ^ c) == hfull) {
-				PutLine(out, "collides: ", $S(2,s), $S(1,&c));
-			}
-		}
-		for (u8 c = '0'; c <= '9'; ++c) {
-			if ((h * 33 ^ c) == hfull) {
-				PutLine(out, "collides: ", $S(2,s), $S(1,&c));
-			}
-		}
-		u8 c = '_';
-		if ((h * 33 ^ c) == hfull) {
-			PutLine(out, "collides: ", $S(2,s), $S(1,&c));
-		}
+		DO(ssizeof(ic)-1,u8 c=ic[i];if((h*33^c)==hfull)PutLine(out, "collides: ", $S(2,s), $S(1,&c)))
 	} else if (n == 5) {
 		u32 h = Hash(4, s);
 		u32 hfull = h * 33 ^ s[4];
-		for (u8 c = 'a'; c <= 'z'; ++c) {
-			if ((h * 33 ^ c) == hfull) {
-				PutLine(out, "collides: ", $S(4,s), $S(1,&c));
-			}
-		}
-		for (u8 c = 'A'; c <= 'Z'; ++c) {
-			if ((h * 33 ^ c) == hfull) {
-				PutLine(out, "collides: ", $S(4,s), $S(1,&c));
-			}
-		}
-		for (u8 c = '0'; c <= '9'; ++c) {
-			if ((h * 33 ^ c) == hfull) {
-				PutLine(out, "collides: ", $S(4,s), $S(1,&c));
-			}
-		}
-		u8 c = '_';
-		if ((h * 33 ^ c) == hfull) {
-			PutLine(out, "collides: ", $S(4,s), $S(1,&c));
-		}
+		DO(ssizeof(ic)-1,u8 c=ic[i];if((h*33^c)==hfull)PutLine(out, "collides: ", $S(4,s), $S(1,&c)))
 	}
 }
 

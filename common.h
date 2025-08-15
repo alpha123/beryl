@@ -29,12 +29,12 @@ typedef int64_t ptrdiff_t;
 
 #include "pp.h"
 
-#define NG_EXPORT __attribute__((dllexport))
+#define BE_EXPORT __attribute__((dllexport))
 
 #ifdef TEST
-#define NG_TEST_EXPORT __attribute__((dllexport))
+#define BE_TEST_EXPORT __attribute__((dllexport))
 #else
-#define NG_TEST_EXPORT
+#define BE_TEST_EXPORT
 #endif
 
 #define ASSUME_NONNULL _Pragma("clang assume_nonnull begin")
@@ -186,11 +186,16 @@ typedef void *JumpBuf[5];
 #define SetJump __builtin_setjmp
 #define Jump(buf) __builtin_longjmp((void **)(buf),1)
 
+// the 3rd argument to __builtin_memcpy_inline must be a constant, and annoyingly clang doesn't recognize this
+// inside the __builtin_constant_p() branch
+#define INLINE_MEMCPY_CASE(n,dst,src) case n: __builtin_memcpy_inline((dst),(src),(n)); break;
+#define INLINE_MEMCPY_SWITCH(k,n,dst,src) do{switch((n)){REPEAT(INC(k),INLINE_MEMCPY_CASE,dst,src)}}while(0)
+
 inline __attribute__((always_inline))
 void Copy8(ssz nbytes, u8 *dst, const u8 *src)
 {
-	if (__builtin_constant_p(nbytes) && nbytes <= 16) {
-		for (ssz i = 0; i < nbytes; ++i) dst[i] = src[i];
+	if (__builtin_constant_p(nbytes) && nbytes <= 128) {
+		INLINE_MEMCPY_SWITCH(128,nbytes,dst,src);
 	} else {
 		asm ("rep movsb" : "+D" (dst), "+S" (src), "+c" (nbytes), "=m" (*(u8 (*)[nbytes])dst) : "m" (*(u8 (*)[nbytes])src));
 	}
@@ -199,10 +204,10 @@ void Copy8(ssz nbytes, u8 *dst, const u8 *src)
 inline __attribute__((always_inline))
 void Copy16(ssz nbytes, u16 *dst, const u16 *src)
 {
-	ix count = nbytes / ssizeof(u16);
-	if (__builtin_constant_p(count) && count <= 16) {
-		for (ix i = 0; i < count; ++i) dst[i] = src[i];
+	if (__builtin_constant_p(nbytes) && nbytes <= 128) {
+		INLINE_MEMCPY_SWITCH(128,nbytes,dst,src);
 	} else {
+		ix count = nbytes / ssizeof(u16);
 		asm ("rep movsw" : "+D" (dst), "+S" (src), "+c" (count), "=m" (*(u16 (*)[count])dst) : "m" (*(u16 (*)[count])src) :);
 	}
 }
@@ -210,10 +215,10 @@ void Copy16(ssz nbytes, u16 *dst, const u16 *src)
 inline __attribute__((always_inline))
 void Copy32(ssz nbytes, u32 *dst, const u32 *src)
 {
-	ix count = nbytes / ssizeof(u32);
-	if (__builtin_constant_p(count) && count <= 16) {
-		for (ix i = 0; i < count; ++i) dst[i] = src[i];
+	if (__builtin_constant_p(nbytes) && nbytes <= 128) {
+		INLINE_MEMCPY_SWITCH(128,nbytes,dst,src);
 	} else {
+		ix count = nbytes / ssizeof(u32);
 		asm ("rep movsd" : "+D" (dst), "+S" (src), "+c" (count), "=m" (*(u32 (*)[count])dst) : "m" (*(u32 (*)[count])src) :);
 	}
 }
@@ -221,10 +226,10 @@ void Copy32(ssz nbytes, u32 *dst, const u32 *src)
 inline __attribute__((always_inline))
 void Copy64(ssz nbytes, u64 *dst, const u64 *src)
 {
-	ix count = nbytes / sizeof(u64);
-	if (__builtin_constant_p(count) && count <= 16) {
-		for (ix i = 0; i < count; ++i) dst[i] = src[i];
+	if (__builtin_constant_p(nbytes) && nbytes <= 128) {
+		INLINE_MEMCPY_SWITCH(128,nbytes,dst,src);
 	} else {
+		ix count = nbytes / sizeof(u64);
 		asm ("rep movsq" : "+D" (dst), "+S" (src), "+c" (count), "=m" (*(u64 (*)[count])dst) : "m" (*(u64 (*)[count])src) :);
 	}
 }
@@ -323,7 +328,7 @@ void *memset(void *d, int c, size_t n)
 	return d;
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) && defined(TEST)
 // allow building individual files as dlls for running the test suite
 
 //NOLINTNEXTLINE

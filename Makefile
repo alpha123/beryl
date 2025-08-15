@@ -1,4 +1,4 @@
-O_FLAGS := -Og -g3 -gcodeview -fno-omit-frame-pointer -fsanitize-trap=undefined,nullability
+O_FLAGS := -O0 -g3 -gcodeview -fno-omit-frame-pointer -fsanitize-trap=undefined,nullability
 Wl_FLAGS := -Wl,--pdb=beryl.pdb
 
 ifeq ($(RELEASE), true)
@@ -6,12 +6,12 @@ ifeq ($(RELEASE), true)
 	Wl_FLAGS :=
 endif
 
-beryl:
+%:
 	clang -Wall -Wextra -Wconversion -Wno-sign-conversion -Wno-multichar \
 	      $(O_FLAGS) -march=native -nostdlib -fno-builtin \
 	      -fno-strict-aliasing -fstrict-flex-arrays=3 -fblocks \
 	      -fno-asynchronous-unwind-tables -fno-omit-frame-pointer \
-	      -fsanitize-trap=undefined,nullability \
+	      -fmacro-backtrace-limit=1 \
 	      -mwindows -mno-stack-arg-probe -Xlinker --stack=0x200000,0x200000 \
-	      -Wl,--gc-sections -fuse-ld=lld $(WL_FLAGS) -Wl,-subsystem,console \
-	      -o $@.exe $@.c -lkernel32 $(LDFLAGS)
+	      -Wl,--gc-sections -fuse-ld=lld $(Wl_FLAGS) -Wl,-subsystem,console \
+	      -o $@.exe $@.c -lkernel32 -ladvapi32 $(LDFLAGS)
