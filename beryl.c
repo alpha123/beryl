@@ -4,13 +4,25 @@
 
 #include "bealloc.c"
 
+#define STRINGIFY_ENUM(x,...) case x: return $S(sizeof(#x)-1,#x);
+
 typedef enum { EOK, EMEM, EBADTOKEN, EPARSEERROR, EBCTOOLONG, ETOOMANYLOCALS, ETOOMANYCONST, EREDECL, ETYPERR } Error;
 
-typedef enum {
-	TEOF, TINVALID, TINT, TATOM, TIDENT,
-	TDO, TEND, TFUN, TIF, TTHEN, TWHILE,
-	TLPAREN, TRPAREN, TPLUS, TMINUS, TSTAR, TPERCENT, TEQ, TASSIGN, TEQEQ
-} TokenType;
+#define LIST_TOKEN_TYPES(X) \
+	X(TEOF) \
+	X(TINVALID) X(TINT) X(TATOM) X(TIDENT) \
+	X(TDO) X(TEND) X(TFUN) X(TIF) X(TTHEN) X(TWHILE) \
+	X(TLPAREN) X(TRPAREN) X(TPLUS) X(TMINUS) X(TSTAR) X(TPERCENT) X(TEQ) X(TASSIGN) X(TEQEQ)
+
+typedef enum { LIST_TOKEN_TYPES(ENUMERATE) } TokenType;
+
+struct StringFmt TokenName(TokenType t)
+{
+	switch (t)
+	{
+	LIST_TOKEN_TYPES(STRINGIFY_ENUM)
+	}
+}
 
 typedef struct {
 	ssz n;
@@ -157,6 +169,33 @@ typedef enum { LIST_OPCODES(ENUMERATE) } Opcode;
 
 typedef u8 Reg;
 typedef u32 Instr;
+
+struct StringFmt OpcodeName(Opcode op)
+{
+	switch (op)
+	{
+	LIST_OPCODES(STRINGIFY_ENUM)
+	}
+}
+
+void Disassemble(struct IoBuf *iobuf, Instr inst)
+{
+#define DEF_OPTYPE_TABLE(op, type) [op] = type,
+	static u8 opcodeTypes[] = {
+		LIST_OPCODES(DEF_OPTYPE_TABLE)
+	};
+#undef DEF_OPTYPE_TABLE
+	const char ws[] = "          \t";
+	struct StringFmt opname = OpcodeName(inst & 0xff);
+	struct StringFmt pad = $S(ssizeof(ws) - (opname.n - 2), ws + (opname.n - 2));
+	switch (opcodeTypes[inst & 0xff])
+	{
+	case OP_FMT_A: PutLine(iobuf, opname, pad, "r",inst >> 8); break;
+	case OP_FMT_AK: PutLine(iobuf, opname, pad, "r",(inst >> 8) & 0xff, "\t\tk",inst >> 16); break;
+	case OP_FMT_AC: PutLine(iobuf, opname, pad, "r",(inst >> 8) & 0xff, "\t\tr",inst >> 16); break;
+	case OP_FMT_ABC: PutLine(iobuf, opname, pad, "r",(inst >> 8) & 0xff, "\tr",(inst >> 16) & 0xff, "\tr",inst >> 24); break;
+	}
+}
 
 typedef struct {
 	u64 rc;
@@ -579,26 +618,10 @@ void mainCRTStartup(void)
 		while ((sr = ReadToken(sn, ss, &tt))) {
 			switch (tt.k)
 			{
-			case TEOF: PutLine(&stdout, "TEOF"); break;
-			case TINVALID: PutLine(&stdout, "TINVALID"); break;
 			case TINT: PutLine(&stdout, "TINT(", tt.intval, ")"); break;
 			case TATOM: PutLine(&stdout, "TATOM (todo)"); break;
 			case TIDENT: PutLine(&stdout, "TIDENT(", $S(tt.ident.n, tt.ident.name), ") => ", tt.ident.hash); break;
-			case TDO: PutLine(&stdout, "TDO"); break;
-			case TEND: PutLine(&stdout, "TEND"); break;
-			case TFUN: PutLine(&stdout, "TFUN"); break;
-			case TIF: PutLine(&stdout, "TIF"); break;
-			case TTHEN: PutLine(&stdout, "TTHEN"); break;
-			case TWHILE: PutLine(&stdout, "TWHILE"); break;
-			case TLPAREN: PutLine(&stdout, "TLPAREN"); break;
-			case TRPAREN: PutLine(&stdout, "TRPAREN"); break;
-			case TPLUS: PutLine(&stdout, "TPLUS"); break;
-			case TMINUS: PutLine(&stdout, "TMINUS"); break;
-			case TSTAR: PutLine(&stdout, "TSTAR"); break;
-			case TPERCENT: PutLine(&stdout, "TPERCENT"); break;
-			case TEQ: PutLine(&stdout, "TEQ"); break;
-			case TASSIGN: PutLine(&stdout, "TASSIGN"); break;
-			case TEQEQ: PutLine(&stdout, "TEQEQ"); break;
+			default: PutLine(&stdout, TokenName(tt.k)); break;
 			}
 			sn -= sr;
 			ss += sr;
@@ -622,16 +645,7 @@ void mainCRTStartup(void)
 
 	for (Instr *i = fs->bcbase; i < fs->pc; ++i) {
 		Instr inst = *i;
-		switch (inst & 0xff)
-		{
-		case OP_RETURN: PutLine(&stdout, "RETURN\tr", inst >> 8); break;
-		case OP_LOADCONST: PutLine(&stdout, "LOADCONST\tr", (inst >> 8) & 0xff, "\tk", inst >> 16); break;
-		case OP_MOVE: PutLine(&stdout, "MOVE    \tr", (inst >> 8) & 0xff, "\tr", inst >> 16); break;
-		case OP_ADD: PutLine(&stdout, "ADD     \tr", (inst >> 8) & 0xff, "\tr", (inst >> 16) & 0xff, "\tr", inst >> 24); break;
-		case OP_SUB: PutLine(&stdout, "SUB     \tr", (inst >> 8) & 0xff, "\tr", (inst >> 16) & 0xff, "\tr", inst >> 24); break;
-		case OP_MUL: PutLine(&stdout, "MUL     \tr", (inst >> 8) & 0xff, "\tr", (inst >> 16) & 0xff, "\tr", inst >> 24); break;
-		case OP_NEG: PutLine(&stdout, "NEG     \tr", (inst >> 8) & 0xff, "\tr", inst >> 16); break;
-		}
+		Disassemble(&stdout, inst);
 	}
 
 	ExitProcess(0);
