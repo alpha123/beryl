@@ -31,6 +31,7 @@ struct DoubleFmt { double f; i32 prec; };
 		i32: FormatSigned, \
 		u64: FormatUnsigned, \
 		i64: FormatSigned, \
+		void *: FormatPtr, \
 		float: FormatSingle, \
 		double: FormatDouble, \
 		char *: FormatCstring, \
@@ -75,6 +76,17 @@ void FormatCstring(struct IoBuf *buf, const char *const s __attribute__((pass_ob
 void FormatStringFmt(struct IoBuf *buf, struct StringFmt fmt)
 {
 	IoBufAppend(buf, fmt.n, fmt.s);
+}
+
+void FormatPtr(struct IoBuf *buf, void *p)
+{
+	uptr x = (uptr)p;
+	u8 s[18];  // 0xffffffffffffffff
+	ssz i = 18;
+	do s[--i] = (x % 16 < 10 ? '0' + x % 16 : 'a' + x % 16 - 10); while (x /= 16);
+	s[--i] = 'x';
+	s[--i] = '0';
+	IoBufAppend(buf, 18 - i, s + i);
 }
 
 void FormatUnsigned(struct IoBuf *buf, u64 x)

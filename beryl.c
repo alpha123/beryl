@@ -150,6 +150,7 @@ BeValue BeFromInt(i32 n)
 __attribute__((always_inline))
 i32 BeToInt(BeValue v)
 {
+	assert((v & BE_TAG_MASK) == BE_TAG_INT);
 	return v & ~BE_TAG_INT;
 }
 
@@ -636,9 +637,16 @@ void mainCRTStartup(void)
 	ValueDesc v = Expression(&cs, 0, 42);
 	ReifyValue(&cs, v, 42);
 
+	BeFun *funcs[256];
+	ix funci = 0;
 	Format(&stdout, "constants: ");
 	for (i16 i = 0; i < fs->nextconst; ++i) {
-		Format(&stdout, BeToInt(fs->constpool[i]), " ");
+		BeValue v = fs->constpool[i];
+		switch (v & BE_TAG_MASK)
+		{
+		case BE_TAG_INT: Format(&stdout, BeToInt(v), " "); break;
+		case BE_TAG_FUN: Format(&stdout, "<function ", (void *)(funcs[funci++] = BeToFun(cs.heap, v)), "> "); break;
+		}
 	}
 	Format(&stdout, "\n\n");
 	IoBufFlush(&stdout);
@@ -647,6 +655,19 @@ void mainCRTStartup(void)
 		Instr inst = *i;
 		Disassemble(&stdout, inst);
 	}
+
+	void (^PrintFun)(BeFun *) = ^(BeFun *f) {
+		PutLine(&stdout, "\nfunction:");
+		for (ix i = 0;; ++i) {
+			Instr inst = f->bc[i];
+			Disassemble(&stdout, inst);
+			if ((inst & 0xff) == OP_RETURN) {
+				break;
+			}
+		}
+	};
+
+	DO(funci, PrintFun(funcs[i]));
 
 	ExitProcess(0);
 }
