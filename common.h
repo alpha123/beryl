@@ -161,11 +161,11 @@ int __builtin_popcountll(unsigned long long);
 // deferred statements out of __attribute__((cleanup)).
 
 // unfortunately clang doesn't succeed in completely inlining our blocks until -O2 and higher, so for -Og debug builds
-// we still need this symbol referenced by the blocks runtime. i /think/ we never need any of the actual blocks runtime
+// we still need these symbols referenced by the blocks runtime. i /think/ we never need any of the actual blocks runtime
 // functions—our blocks are always executed in the same scope they are defined, so we can reasonably hope the compiler
 // never decides to heap allocate them.
-void *_NSConcreteStackBlock[128] = {0};
-void *_NSConcreteGlobalBlock[128] = {0};
+void *_NSConcreteStackBlock;
+void *_NSConcreteGlobalBlock;
 
 inline __attribute__((always_inline))
 void ExecDefer(void (^*b)(void)) { (*b)(); }

@@ -12,7 +12,8 @@ typedef enum { EOK, EMEM, EBADTOKEN, EPARSEERROR, EBCTOOLONG, ETOOMANYLOCALS, ET
 	X(TEOF) \
 	X(TINVALID) X(TINT) X(TATOM) X(TIDENT) \
 	X(TDO) X(TEND) X(TFUN) X(TIF) X(TTHEN) X(TWHILE) \
-	X(TLPAREN) X(TRPAREN) X(TPLUS) X(TMINUS) X(TSTAR) X(TPERCENT) X(TEQ) X(TASSIGN) X(TEQEQ)
+	X(TCOMMA) X(TLPAREN) X(TRPAREN) \
+	X(TPLUS) X(TMINUS) X(TSTAR) X(TPERCENT) X(TEQ) X(TASSIGN) X(TEQEQ)
 
 typedef enum { LIST_TOKEN_TYPES(ENUMERATE) } TokenType;
 
@@ -69,6 +70,7 @@ ssz ReadToken(ssz n, const u8 s[n], Token *t)
 #define YIELD(tk) t->k = (tk); return i+1;
 	switch (s[i])
 	{
+	case ',': YIELD(TCOMMA);
 	case '(': YIELD(TLPAREN);
 	case ')': YIELD(TRPAREN);
 	case '+': YIELD(TPLUS);
@@ -154,6 +156,12 @@ i32 BeToInt(BeValue v)
 	return v & ~BE_TAG_INT;
 }
 
+__attribute__((always_inline))
+BeValue BeFromFloat(BeHeap heap, float f)
+{
+	
+}
+
 enum { OP_FMT_A, OP_FMT_AK, OP_FMT_ABC, OP_FMT_AC };
 
 #define LIST_OPCODES(X) \
@@ -182,7 +190,7 @@ struct StringFmt OpcodeName(Opcode op)
 void Disassemble(struct IoBuf *iobuf, Instr inst)
 {
 #define DEF_OPTYPE_TABLE(op, type) [op] = type,
-	static u8 opcodeTypes[] = {
+	static const u8 opcodeTypes[] = {
 		LIST_OPCODES(DEF_OPTYPE_TABLE)
 	};
 #undef DEF_OPTYPE_TABLE
@@ -204,6 +212,7 @@ typedef struct {
 
 typedef struct {
 	BeObj obj;
+	ssz z;
 	Instr *bc;
 	BeValue constpool[];
 } BeFun;
@@ -211,7 +220,7 @@ typedef struct {
 _Static_assert(sizeof(BeValue) % _Alignof(Instr) == 0);  // bc is placed immediately after constpool above, make sure it is aligned
 
 __attribute__((always_inline))
-BeValue BeFromFun(BeHeap *heap, BeFun *fun)
+BeValue BeFromFun(const BeHeap *heap, const BeFun *fun)
 {
 	assert((uptr)fun - (uptr)heap <= (u32)-1);
 	assert((uptr)fun % 8 == 0);
@@ -231,7 +240,9 @@ typedef struct {
 	Reg r;
 } LocalVar;
 
-enum { BE_MAX_CONST = 256, BE_MAX_LOCAL = 256, BE_FUNSTATE_RESERVE_Z = 64*4096 };
+_Static_assert(sizeof(LocalVar) == 24);
+
+enum { BE_MAX_CONST = 256, BE_MAX_LOCAL = 256, BE_COMPILER_ARENA_Z = 2*1024*1024 };
 
 typedef struct FunctionState {
 	BeValue constpool[BE_MAX_CONST];
@@ -245,13 +256,13 @@ typedef struct FunctionState {
 	Instr bcbase[];
 } FunctionState;
 
-_Static_assert((BE_FUNSTATE_RESERVE_Z - offsetof(FunctionState,bcbase)) % 4 == 0);
-
 typedef struct {
 	JumpBuf exh;
 	Token t;
 	ssz n;
 	u8 *s;
+	u8 *arenabase;
+	u8 *arenanext;
 	BeHeap *heap;
 	FunctionState *fs;
 	Error err;
@@ -275,14 +286,10 @@ i16 PushConstant(CompilerState *cs, BeValue constant)
 
 void Emit(CompilerState *cs, Instr inst)
 {
-	if ((uptr)cs->fs->pc == (uptr)cs->fs->bcbase + BE_FUNSTATE_RESERVE_Z) {
+	if ((uptr)cs->fs->pc >= (uptr)cs->arenabase + BE_COMPILER_ARENA_Z) {
 		Raise(cs, EBCTOOLONG);
 	}
-	if ((uptr)cs->fs->pc % 4096 == 0) {
-		if (VirtualAlloc(cs->fs->pc, 4096, MEM_COMMIT, PAGE_READWRITE) == NULL) {
-			Raise(cs, EMEM);
-		}
-	}
+	++cs->arenanext;
 	*cs->fs->pc++ = inst;
 }
 
@@ -316,7 +323,7 @@ i32 LookupLocal(CompilerState *cs, Identifier *ident, i16 scope, LocalVar **out)
 		i = (i + step) & BE_MAX_LOCAL-1;
 		LocalVar *var = &cs->fs->locals[i];
 		if (var->n == 0) {
-			if (cs->fs->nlocals == BE_MAX_LOCAL) {
+			if (cs->fs->nlocals == BE_MAX_LOCAL) {  // FIXME this seems wrong
 				Raise(cs, ETOOMANYLOCALS);
 			}
 			*out = var;
@@ -346,7 +353,8 @@ Reg ReifyValue(CompilerState *cs, ValueDesc v, i32 reghint)
 	switch (v.k)
 	{
 	case VUNBOUND:
-		assert(r=0);
+		assert(0);
+		__builtin_unreachable();
 		break;
 	case VREG:
 		r = v.r;
@@ -422,22 +430,32 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 	if (name.k == VBOUND) {
 		Raise(cs, EREDECL);
 	}
-	FunctionState *fs = VirtualAlloc(NULL, BE_FUNSTATE_RESERVE_Z, MEM_RESERVE, PAGE_NOACCESS);
-	if (fs == NULL) {
-		Raise(cs, EMEM);
+	if (cs->arenanext + sizeof(FunctionState) > cs->arenabase + BE_COMPILER_ARENA_Z) {
+		Raise(cs, EBCTOOLONG);
 	}
-	if (VirtualAlloc(fs, sizeof(FunctionState), MEM_COMMIT, PAGE_READWRITE) == NULL) {
-		Raise(cs, EMEM);
-	}
+	FunctionState *fs = (FunctionState *)cs->arenanext;
+	cs->arenanext += sizeof(FunctionState);
 	fs->parent = cs->fs;
 	fs->pc = fs->bcbase;
 	fs->nextreg = 0;
 	fs->nlocals = 0;
+	Fill64(ssizeof(fs->locals), (void *)fs->locals, 0);
 	fs->nextconst = 0;
 	fs->scope = 0;
 	cs->fs = fs;
 	Consume(cs, TLPAREN);
+	i32 nparams = 0;
+	if (cs->t.k == TIDENT) {
+		do {
+			Token paramt = cs->t;
+			Consume(cs, TIDENT);
+			ValueDesc param = ParseIdent(cs, &paramt, nparams);
+			assert(param.var->r == nparams);
+			++nparams;
+		} while (cs->t.k == TCOMMA && (Advance(cs),1));
+	}
 	Consume(cs, TRPAREN);
+	AllocReg(cs);
 	ValueDesc ret = Expression(cs, 0, 0);
 	Reg r = ReifyValue(cs, ret, 0);
 	if (r != 0) {
@@ -447,11 +465,12 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 	ssz bcoffset = sizeof(BeFun) + fs->nextconst * sizeof(BeValue);
 	ssz bcsize = (ptrdiff)fs->pc - (ptrdiff)fs->bcbase;
 	BeFun *fun = rpmalloc_heap_alloc(cs->heap, bcoffset + bcsize);
+	fun->z = bcoffset + bcsize;
 	fun->bc = (Instr *)((u8 *)fun + bcoffset);
 	Copy32(bcsize, fun->bc, fs->bcbase);
 	Copy32(fs->nextconst * sizeof(BeValue), fun->constpool, fs->constpool);
 	cs->fs = fs->parent;
-	VirtualFree(fs, 0, MEM_RELEASE);
+	cs->arenanext = (u8 *)fs;
 	++fun->obj.rc;
 	i16 ki = PushConstant(cs, BeFromFun(cs->heap, fun));
 	return (ValueDesc){.k = VCONST, .constidx = ki};
@@ -541,7 +560,7 @@ ValueDesc Expression(CompilerState *cs, i32 rbp, i32 dst)
 }
 
 #define TYPECHECK(v,t) do{if(unlikely(((v)&BE_TAG_MASK)!=(t)))Raise(cs,ETYPERR);}while(0)
-#define CHECK_NUMBER(v) do{if(unlikely(((v)&NUMBER_CHECK_a&NUMBER_CHECK_b)!=NUMBER_CHECK_c))Raise(cs,ETYPERR);}while(0)
+#define CHECK_NUMBER(v) do{if(unlikely(((v)>>BE_NUMBER_CHECK_SHIFT)!=BE_NUMBER_CHECK_CONST>>1))Raise(cs,ETYPERR);}while(0)
 
 struct {
 	Opcode op;
@@ -556,10 +575,10 @@ struct {
 ValueDesc ParseMonad(CompilerState *cs, Token *t, i32 dst)
 {
 	ValueDesc w = Expression(cs, MONADIC_BP, dst);
-	if (w.k == VCONST) {
-		BeValue folded = MONADIC_OPS[t->k].eval(cs, cs->fs->constpool[w.constidx]);
-		cs->fs->constpool[w.constidx] = folded;
-	}
+	//if (w.k == VCONST) {
+	//	BeValue folded = MONADIC_OPS[t->k].eval(cs, cs->fs->constpool[w.constidx]);
+	//	cs->fs->constpool[w.constidx] = folded;
+	//}
 	Reg rw = ReifyValue(cs, w, dst);
 	EmitAD(cs, MONADIC_OPS[t->k].op, (Reg)dst, rw);
 	return (ValueDesc){.k = VREG, .r = (Reg)dst};
@@ -575,9 +594,8 @@ Opcode DYADIC_OPS[] = {
 ValueDesc ParseDyad(CompilerState *cs, Token *t, i32 dst, ValueDesc a)
 {
 	Reg ra = ReifyValue(cs, a, dst);
-	Reg rw = AllocReg(cs);
-	ValueDesc w = Expression(cs, TOKEN_TABLE[t->k].lbp, rw);
-	rw = ReifyValue(cs, w, rw);
+	ValueDesc w = Expression(cs, TOKEN_TABLE[t->k].lbp, -1);
+	Reg rw = ReifyValue(cs, w, -1);
 	EmitABC(cs, DYADIC_OPS[t->k], (Reg)dst, ra, rw);
 	FreeReg(cs, rw);
 	return (ValueDesc){.k = VREG, .r = (Reg)dst};
@@ -597,6 +615,7 @@ void mainCRTStartup(void)
 	FunctionState *fs = (FunctionState *)fsbuf;
 	CompilerState cs = {0};
 	cs.fs = fs;
+	cs.arenanext = cs.arenabase = VirtualAlloc(NULL, BE_COMPILER_ARENA_Z, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 	cs.heap = rpmalloc_heap_acquire();
 
 	if (SetJump(cs.exh)) {
