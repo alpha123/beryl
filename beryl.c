@@ -142,6 +142,8 @@ enum {
         BE_IMMFLOAT_CHECK_SHIFT = 30, BE_IMMFLOAT_CHECK_CONST = 0x2
 };
 
+_Static_assert(BE_TAG_INT == 0);
+
 __attribute__((always_inline))
 BeValue BeFromInt(i32 n)
 {
@@ -214,6 +216,7 @@ typedef struct {
 	BeObj obj;
 	ssz z;
 	Instr *bc;
+	u8 maxreg;
 	BeValue constpool[];
 } BeFun;
 
@@ -230,6 +233,7 @@ BeValue BeFromFun(const BeHeap *heap, const BeFun *fun)
 __attribute__((always_inline))
 BeFun *BeToFun(BeHeap *heap, BeValue v)
 {
+	assert((v & BE_TAG_MASK) == BE_TAG_FUN);
 	return (BeFun *)((uptr)heap + (v << 3));
 }
 
@@ -249,10 +253,11 @@ typedef struct FunctionState {
 	LocalVar locals[BE_MAX_LOCAL];
 	struct FunctionState *parent;
 	Instr *pc;
-	i32 nextreg;
 	i32 nlocals;
 	i16 nextconst;
 	i16 scope;
+	Reg nextreg;
+	Reg maxreg;
 	Instr bcbase[];
 } FunctionState;
 
@@ -305,12 +310,13 @@ void EmitABC(CompilerState *cs, Opcode op, Reg a, Reg b, Reg c)
 
 Reg AllocReg(CompilerState *cs)
 {
-	return (Reg)cs->fs->nextreg++;
+	if (cs->fs->nextreg > cs->fs->maxreg) ++cs->fs->maxreg;
+	return cs->fs->nextreg++;
 }
 
 void FreeReg(CompilerState *cs, Reg r)
 {
-	if (r == cs->fs->nextreg-1) {
+	if (cs->fs->nextreg - r == 1) {
 		--cs->fs->nextreg;
 	}
 }
@@ -451,6 +457,9 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 			Consume(cs, TIDENT);
 			ValueDesc param = ParseIdent(cs, &paramt, nparams);
 			assert(param.var->r == nparams);
+			if (param.k != VUNBOUND) {
+				Raise(cs, EREDECL);
+			}
 			++nparams;
 		} while (cs->t.k == TCOMMA && (Advance(cs),1));
 	}
@@ -466,6 +475,7 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 	ssz bcsize = (ptrdiff)fs->pc - (ptrdiff)fs->bcbase;
 	BeFun *fun = rpmalloc_heap_alloc(cs->heap, bcoffset + bcsize);
 	fun->z = bcoffset + bcsize;
+	fun->maxreg = fs->maxreg;
 	fun->bc = (Instr *)((u8 *)fun + bcoffset);
 	Copy32(bcsize, fun->bc, fs->bcbase);
 	Copy32(fs->nextconst * sizeof(BeValue), fun->constpool, fs->constpool);
@@ -616,7 +626,8 @@ void mainCRTStartup(void)
 	CompilerState cs = {0};
 	cs.fs = fs;
 	cs.arenanext = cs.arenabase = VirtualAlloc(NULL, BE_COMPILER_ARENA_Z, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-	cs.heap = rpmalloc_heap_acquire();
+	BeHeap heap = {0};
+	cs.heap = &heap;
 
 	if (SetJump(cs.exh)) {
 		PutLine(&stdout, "error, ", cs.err);
