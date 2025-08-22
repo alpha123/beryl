@@ -44,77 +44,6 @@
 //  a new block).
 #define RPMALLOC_GROW_OR_FAIL 2
 
-typedef struct rpmalloc_global_statistics_t {
-	//! Current amount of virtual memory mapped, all of which might not have been committed (only if
-	//! ENABLE_STATISTICS=1)
-	size_t mapped;
-	//! Peak amount of virtual memory mapped, all of which might not have been committed (only if ENABLE_STATISTICS=1)
-	size_t mapped_peak;
-	//! Current amount of memory in global caches for small and medium sizes (<32KiB)
-	size_t cached;
-	//! Current amount of memory allocated in huge allocations, i.e larger than LARGE_SIZE_LIMIT which is 2MiB by
-	//! default (only if ENABLE_STATISTICS=1)
-	size_t huge_alloc;
-	//! Peak amount of memory allocated in huge allocations, i.e larger than LARGE_SIZE_LIMIT which is 2MiB by default
-	//! (only if ENABLE_STATISTICS=1)
-	size_t huge_alloc_peak;
-	//! Total amount of memory mapped since initialization (only if ENABLE_STATISTICS=1)
-	size_t mapped_total;
-	//! Total amount of memory unmapped since initialization  (only if ENABLE_STATISTICS=1)
-	size_t unmapped_total;
-} rpmalloc_global_statistics_t;
-
-typedef struct rpmalloc_thread_statistics_t {
-	//! Current number of bytes available in thread size class caches for small and medium sizes (<32KiB)
-	size_t sizecache;
-	//! Current number of bytes available in thread span caches for small and medium sizes (<32KiB)
-	size_t spancache;
-	//! Total number of bytes transitioned from thread cache to global cache (only if ENABLE_STATISTICS=1)
-	size_t thread_to_global;
-	//! Total number of bytes transitioned from global cache to thread cache (only if ENABLE_STATISTICS=1)
-	size_t global_to_thread;
-	//! Per span count statistics (only if ENABLE_STATISTICS=1)
-	struct {
-		//! Currently used number of spans
-		size_t current;
-		//! High water mark of spans used
-		size_t peak;
-		//! Number of spans transitioned to global cache
-		size_t to_global;
-		//! Number of spans transitioned from global cache
-		size_t from_global;
-		//! Number of spans transitioned to thread cache
-		size_t to_cache;
-		//! Number of spans transitioned from thread cache
-		size_t from_cache;
-		//! Number of spans transitioned to reserved state
-		size_t to_reserved;
-		//! Number of spans transitioned from reserved state
-		size_t from_reserved;
-		//! Number of raw memory map calls (not hitting the reserve spans but resulting in actual OS mmap calls)
-		size_t map_calls;
-	} span_use[64];
-	//! Per size class statistics (only if ENABLE_STATISTICS=1)
-	struct {
-		//! Current number of allocations
-		size_t alloc_current;
-		//! Peak number of allocations
-		size_t alloc_peak;
-		//! Total number of allocations
-		size_t alloc_total;
-		//! Total number of frees
-		size_t free_total;
-		//! Number of spans transitioned to cache
-		size_t spans_to_cache;
-		//! Number of spans transitioned from cache
-		size_t spans_from_cache;
-		//! Number of spans transitioned from reserved state
-		size_t spans_from_reserved;
-		//! Number of raw memory map calls (not hitting the reserve spans but resulting in actual OS mmap calls)
-		size_t map_calls;
-	} size_use[128];
-} rpmalloc_thread_statistics_t;
-
 //! Heap type
 typedef struct BeHeap BeHeap;
 
@@ -152,66 +81,54 @@ typedef struct rpmalloc_config_t {
 } rpmalloc_config_t;
 
 //! Initialize allocator
-RPMALLOC_EXPORT int
-rpmalloc_initialize(void);
+RPMALLOC_EXPORT
+int rpmalloc_initialize(void);
 
 //! Initialize allocator
-RPMALLOC_EXPORT int
-rpmalloc_initialize_config(rpmalloc_config_t* config);
+RPMALLOC_EXPORT
+int rpmalloc_initialize_config(rpmalloc_config_t* config);
 
 //! Get allocator configuration
-RPMALLOC_EXPORT const rpmalloc_config_t*
-rpmalloc_config(void);
-
-//! Get per-thread statistics
-RPMALLOC_EXPORT void
-rpmalloc_thread_statistics(rpmalloc_thread_statistics_t* stats);
-
-//! Get global statistics
-RPMALLOC_EXPORT void
-rpmalloc_global_statistics(rpmalloc_global_statistics_t* stats);
-
-//! Dump all statistics in human readable format to file (should be a FILE*)
-RPMALLOC_EXPORT void
-rpmalloc_dump_statistics(void *file);
+RPMALLOC_EXPORT
+const rpmalloc_config_t* rpmalloc_config(void);
 
 //! Query the usable size of the given memory block (from given pointer to the end of block)
-RPMALLOC_EXPORT size_t
-rpmalloc_usable_size(void *ptr);
+RPMALLOC_EXPORT
+size_t rpmalloc_usable_size(void *ptr);
 
 //! Heap API is implemented with the strict assumption that only one single thread will call heap functions for a given
 //  heap at any given time, no functions are thread safe.
 void BeInitHeap(BeHeap *heap);
 
 //! Allocate a memory block of at least the given size using the given heap.
-RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
-rpmalloc_heap_alloc(BeHeap *heap, size_t size) RPMALLOC_ATTRIB_MALLOC RPMALLOC_ATTRIB_ALLOC_SIZE(2);
+RPMALLOC_EXPORT RPMALLOC_ALLOCATOR
+void *rpmalloc_heap_alloc(BeHeap *heap, size_t size) RPMALLOC_ATTRIB_MALLOC RPMALLOC_ATTRIB_ALLOC_SIZE(2);
 
 //! Allocate a memory block of at least the given size using the given heap. The returned
 //  block will have the requested alignment. Alignment must be a power of two and a multiple of sizeof(void*),
 //  and should ideally be less than memory page size. A caveat of rpmalloc
 //  internals is that this must also be strictly less than the span size (default 64KiB).
-RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
-rpmalloc_heap_aligned_alloc(BeHeap *heap, size_t alignment, size_t size) RPMALLOC_ATTRIB_MALLOC
+RPMALLOC_EXPORT RPMALLOC_ALLOCATOR
+void *rpmalloc_heap_aligned_alloc(BeHeap *heap, size_t alignment, size_t size) RPMALLOC_ATTRIB_MALLOC
     RPMALLOC_ATTRIB_ALLOC_SIZE(3);
 
 //! Allocate a memory block of at least the given size using the given heap and zero initialize it.
-RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
-rpmalloc_heap_calloc(BeHeap *heap, size_t num, size_t size) RPMALLOC_ATTRIB_MALLOC
+RPMALLOC_EXPORT RPMALLOC_ALLOCATOR
+void *rpmalloc_heap_calloc(BeHeap *heap, size_t num, size_t size) RPMALLOC_ATTRIB_MALLOC
     RPMALLOC_ATTRIB_ALLOC_SIZE2(2, 3);
 
 //! Allocate a memory block of at least the given size using the given heap and zero initialize it. The returned
 //  block will have the requested alignment. Alignment must either be zero, or a power of two and a multiple of
 //  sizeof(void*), and should ideally be less than memory page size. A caveat of rpmalloc internals is that this must
 //  also be strictly less than the span size (default 64KiB).
-RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
-rpmalloc_heap_aligned_calloc(BeHeap *heap, size_t alignment, size_t num, size_t size) RPMALLOC_ATTRIB_MALLOC
+RPMALLOC_EXPORT RPMALLOC_ALLOCATOR
+void *rpmalloc_heap_aligned_calloc(BeHeap *heap, size_t alignment, size_t num, size_t size) RPMALLOC_ATTRIB_MALLOC
     RPMALLOC_ATTRIB_ALLOC_SIZE2(3, 4);
 
 //! Reallocate the given block to at least the given size. The memory block MUST be allocated
 //  by the same heap given to this function.
-RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
-rpmalloc_heap_realloc(BeHeap *heap, void *ptr, size_t size, unsigned int flags) RPMALLOC_ATTRIB_MALLOC
+RPMALLOC_EXPORT RPMALLOC_ALLOCATOR
+void *rpmalloc_heap_realloc(BeHeap *heap, void *ptr, size_t size, unsigned int flags) RPMALLOC_ATTRIB_MALLOC
     RPMALLOC_ATTRIB_ALLOC_SIZE(3);
 
 //! Reallocate the given block to at least the given size. The memory block MUST be allocated
@@ -219,22 +136,22 @@ rpmalloc_heap_realloc(BeHeap *heap, void *ptr, size_t size, unsigned int flags) 
 //  Alignment must be either zero, or a power of two and a multiple of sizeof(void*), and should ideally be
 //  less than memory page size. A caveat of rpmalloc internals is that this must also be strictly less than
 //  the span size (default 64KiB).
-RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
-rpmalloc_heap_aligned_realloc(BeHeap *heap, void *ptr, size_t alignment, size_t size,
+RPMALLOC_EXPORT RPMALLOC_ALLOCATOR
+void *rpmalloc_heap_aligned_realloc(BeHeap *heap, void *ptr, size_t alignment, size_t size,
                               unsigned int flags) RPMALLOC_ATTRIB_MALLOC RPMALLOC_ATTRIB_ALLOC_SIZE(4);
 
 //! Free the given memory block from the given heap. The memory block MUST be allocated
 //  by the same heap given to this function.
-RPMALLOC_EXPORT void
-rpmalloc_heap_free(BeHeap *heap, void *ptr);
+RPMALLOC_EXPORT
+void rpmalloc_heap_free(BeHeap *heap, void *ptr);
 
 //! Free all memory allocated by the heap
-RPMALLOC_EXPORT void
-rpmalloc_heap_free_all(BeHeap *heap);
+RPMALLOC_EXPORT
+void rpmalloc_heap_free_all(BeHeap *heap);
 
 //! Returns which heap the given pointer is allocated on
-RPMALLOC_EXPORT BeHeap*
-rpmalloc_get_heap_for_ptr(void *ptr);
+RPMALLOC_EXPORT
+BeHeap *rpmalloc_get_heap_for_ptr(void *ptr);
 
 /* rpmalloc.c  -  Memory allocator  -  Public Domain  -  2016-2020 Mattias
  * Jansson
@@ -251,19 +168,12 @@ rpmalloc_get_heap_for_ptr(void *ptr);
 
 #include <stdatomic.h>
 
-#if defined(__clang__)
+#pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-macros"
 #pragma clang diagnostic ignored "-Wunused-function"
-#if __has_warning("-Wreserved-identifier")
 #pragma clang diagnostic ignored "-Wreserved-identifier"
-#endif
-#if __has_warning("-Wstatic-in-inline")
 #pragma clang diagnostic ignored "-Wstatic-in-inline"
-#endif
-#if __has_warning("-Wunsafe-buffer-usage")
 #pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
-#endif
-#endif
 
 #if defined(_WIN32) || defined(__WIN32__) || defined(_WIN64)
 #define PLATFORM_WINDOWS 1
@@ -343,17 +253,6 @@ madvise(caddr_t, size_t, int);
 
 #define pointer_offset(ptr, ofs) (void*)((char*)(ptr) + (ptrdiff_t)(ofs))
 #define pointer_diff(first, second) (ptrdiff_t)((const char*)(first) - (const char*)(second))
-
-////////////
-///
-/// Build time configurable limits
-///
-//////
-
-#ifndef ENABLE_STATISTICS
-//! Enable statistics
-#define ENABLE_STATISTICS 0
-#endif
 
 ////////////
 ///
@@ -584,7 +483,8 @@ static const size_class_t global_size_class[SIZE_CLASS_COUNT] = {
     MCLASS(7168),   MCLASS(8192),   MCLASS(10240),  MCLASS(12288),  MCLASS(14336),  MCLASS(16384),  LCLASS(20480),
     LCLASS(24576),  LCLASS(28672),  LCLASS(32768),  LCLASS(40960),  LCLASS(49152),  LCLASS(57344),  LCLASS(65536),
     LCLASS(81920),  LCLASS(98304),  LCLASS(114688), LCLASS(131072), LCLASS(163840), LCLASS(196608), LCLASS(229376),
-    LCLASS(262144), LCLASS(327680), LCLASS(393216), LCLASS(458752), LCLASS(524288)};
+    LCLASS(262144), LCLASS(327680), LCLASS(393216), LCLASS(458752), LCLASS(524288)
+};
 
 //! Threshold number of pages for when free pages are decommitted
 static uint32_t global_page_free_overflow[4] = {16, 8, 2, 0};
@@ -1691,3 +1591,5 @@ BeHeap *rpmalloc_get_heap_for_ptr(void *ptr)
 		return span_get_page_from_block(span, ptr)->heap;
 	return 0;
 }
+
+#pragma clang diagnostic pop
