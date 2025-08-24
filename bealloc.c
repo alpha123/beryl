@@ -13,12 +13,9 @@
 #pragma once
 
 // TODO:
-// - move BeHeap to before the start of the reserved address space
-//   - remove the ->heap members, find heap by masking to 4GB and then ((BeHeap *)ptr)[-1]
-// - Region -> Range
-// - block_t* -> Block *
-// - switch to signed types
-// - remove atomic stuff
+// - [ ] switch to signed types
+// - [ ] remove atomic stuff
+// - [ ] change error handling to use jumps
 
 #include "common.h"
 #include <immintrin.h>
@@ -45,7 +42,7 @@
 #define RPMALLOC_GROW_OR_FAIL 2
 
 //! Heap type
-typedef struct BeHeap BeHeap;
+typedef struct BeHeapInternal BeHeap;
 
 typedef struct rpmalloc_config_t {
 	//! Size of memory pages. The page size MUST be a power of two. All memory mapping
@@ -98,7 +95,8 @@ size_t rpmalloc_usable_size(void *ptr);
 
 //! Heap API is implemented with the strict assumption that only one single thread will call heap functions for a given
 //  heap at any given time, no functions are thread safe.
-void BeInitHeap(BeHeap *heap);
+BeHeap *BeCreateHeap(void);
+void BeDestroyHeap(BeHeap *heap);
 
 //! Allocate a memory block of at least the given size using the given heap.
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR
@@ -111,19 +109,6 @@ void *rpmalloc_heap_alloc(BeHeap *heap, size_t size) RPMALLOC_ATTRIB_MALLOC RPMA
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR
 void *rpmalloc_heap_aligned_alloc(BeHeap *heap, size_t alignment, size_t size) RPMALLOC_ATTRIB_MALLOC
     RPMALLOC_ATTRIB_ALLOC_SIZE(3);
-
-//! Allocate a memory block of at least the given size using the given heap and zero initialize it.
-RPMALLOC_EXPORT RPMALLOC_ALLOCATOR
-void *rpmalloc_heap_calloc(BeHeap *heap, size_t num, size_t size) RPMALLOC_ATTRIB_MALLOC
-    RPMALLOC_ATTRIB_ALLOC_SIZE2(2, 3);
-
-//! Allocate a memory block of at least the given size using the given heap and zero initialize it. The returned
-//  block will have the requested alignment. Alignment must either be zero, or a power of two and a multiple of
-//  sizeof(void*), and should ideally be less than memory page size. A caveat of rpmalloc internals is that this must
-//  also be strictly less than the span size (default 64KiB).
-RPMALLOC_EXPORT RPMALLOC_ALLOCATOR
-void *rpmalloc_heap_aligned_calloc(BeHeap *heap, size_t alignment, size_t num, size_t size) RPMALLOC_ATTRIB_MALLOC
-    RPMALLOC_ATTRIB_ALLOC_SIZE2(3, 4);
 
 //! Reallocate the given block to at least the given size. The memory block MUST be allocated
 //  by the same heap given to this function.
@@ -151,7 +136,7 @@ void rpmalloc_heap_free_all(BeHeap *heap);
 
 //! Returns which heap the given pointer is allocated on
 RPMALLOC_EXPORT
-BeHeap *rpmalloc_get_heap_for_ptr(void *ptr);
+struct BeHeapInternal *rpmalloc_get_heap_for_ptr(void *ptr);
 
 /* rpmalloc.c  -  Memory allocator  -  Public Domain  -  2016-2020 Mattias
  * Jansson
@@ -326,26 +311,26 @@ void wait_spin(void)
 //////
 
 //! A memory heap, per thread
-typedef struct BeHeap BeHeap;
+typedef struct BeHeapInternal BeHeapInternal;
 //! Span of memory pages
 typedef struct HeapSpan HeapSpan;
 //! Memory page
 typedef struct HeapPage HeapPage;
 //! Memory block
-typedef struct block_t block_t;
+typedef struct Block Block;
 //! Size class for a memory block
-typedef struct size_class_t size_class_t;
+typedef struct SizeClass SizeClass;
 
 //! Memory page type
-typedef enum page_type_t {
+typedef enum PageType {
 	PAGE_SMALL,   // 64KiB
 	PAGE_MEDIUM,  // 4MiB
 	PAGE_LARGE,   // 64MiB
 	PAGE_HUGE
-} page_type_t;
+} PageType;
 
 //! Block size class
-struct size_class_t {
+struct SizeClass {
 	//! Size of blocks in this class
 	uint32_t block_size;
 	//! Number of blocks in each chunk
@@ -353,9 +338,9 @@ struct size_class_t {
 };
 
 //! A memory block
-struct block_t {
+struct Block {
 	//! Next block in list
-	block_t* next;
+	Block *next;
 };
 
 //! A page contains blocks of a given size
@@ -371,7 +356,7 @@ struct HeapPage {
 	//! Block used count
 	uint32_t block_used;
 	//! Page type
-	page_type_t page_type;
+	PageType page_type;
 	//! Flag set if part of heap full list
 	uint32_t is_full : 1;
 	//! Flag set if part of heap free list
@@ -387,9 +372,7 @@ struct HeapPage {
 	//! Local free list count
 	uint32_t local_free_count;
 	//! Local free list
-	block_t* local_free;
-	//! Owning heap
-	BeHeap *heap;
+	Block *local_free;
 	//! Next page in list
 	HeapPage *next;
 	//! Previous page in list
@@ -402,8 +385,6 @@ struct HeapPage {
 struct HeapSpan {
 	//! Page header
 	HeapPage page;
-	//! Owning heap
-	BeHeap *heap;
 	//! Page address mask
 	uintptr_t page_address_mask;
 	//! Number of pages initialized
@@ -413,7 +394,7 @@ struct HeapSpan {
 	//! Number of bytes per page
 	uint32_t page_size;
 	//! Page type
-	page_type_t page_type;
+	PageType page_type;
 	//! Offset to start of mapped memory region
 	uint32_t offset;
 	//! Mapped size
@@ -422,10 +403,20 @@ struct HeapSpan {
 	HeapSpan *next;
 };
 
-// Control structure for a heap, either a thread heap or a first class heap if enabled
-struct BeHeap {
+// Important distinction between the BeHeap * and BeHeapInternal * types:
+//
+// A BeHeapInternal * is a pointer to the following object, which is located immediately before a 4 GiB area containing
+// all object allocations. A BeHeap * is a pointer to that 4 GiB region. These are the same type so that one can obtain
+// a BeHeapInternal * from &heap[-1] on a BeHeap. BeHeap is the user-facing type, and all the functions that take a
+// BeHeap offset it by -1 to pass to the functions expecting a BeHeapInternal.
+//
+// The reason for doing this is so that the runtime can use only a single register to both offset compressed pointers
+// and to pass to allocation/deallocation functions that access the heap.
+//
+// Note: This also allows us to find the heap for a page or span by masking to 4 GiB and stepping back -1.
+struct BeHeapInternal {
 	//! Heap local free list for small size classes
-	block_t* local_free[SIZE_CLASS_COUNT];
+	Block *local_free[SIZE_CLASS_COUNT];
 	//! Available non-full pages for each size class
 	HeapPage *page_available[SIZE_CLASS_COUNT];
 	//! Free pages for each page type
@@ -438,15 +429,21 @@ struct BeHeap {
 	HeapSpan *span_partial[3];
 	//! Spans in full use for each page type
 	HeapSpan *span_used[4];
-	//! Heap base address
+	//! Root address of mapped memory (before alignment)
+	void *base;
+	//! Old generation reserved space
 	u8 *mark;
 	//! Finalization state flag
 	uint32_t finalize;
 };
 
+enum { BE_MAX_HEAP = 4ll * 1024 * 1024 * 1024, BE_HEAP_ALIGN = BE_MAX_HEAP };
+
 _Static_assert(sizeof(HeapPage) <= PAGE_HEADER_SIZE, "Invalid page header size");
 _Static_assert(sizeof(HeapSpan) <= SPAN_HEADER_SIZE, "Invalid span header size");
-_Static_assert(sizeof(BeHeap) <= 4096, "Invalid heap size");
+_Static_assert(sizeof(BeHeapInternal) <= 4096, "Invalid heap size");
+
+#define HEAPOF(thing) (&((BeHeapInternal *)((uptr)(thing) & ~(BE_HEAP_ALIGN-1)))[-1])
 
 ////////////
 ///
@@ -466,7 +463,7 @@ static rpmalloc_config_t global_config = {0};
 	{ (n * SMALL_GRANULARITY), (MEDIUM_PAGE_SIZE - PAGE_HEADER_SIZE) / (n * SMALL_GRANULARITY) }
 #define LCLASS(n) \
 	{ (n * SMALL_GRANULARITY), (LARGE_PAGE_SIZE - PAGE_HEADER_SIZE) / (n * SMALL_GRANULARITY) }
-static const size_class_t global_size_class[SIZE_CLASS_COUNT] = {
+static const SizeClass global_size_class[SIZE_CLASS_COUNT] = {
     SCLASS(1),      SCLASS(1),      SCLASS(2),      SCLASS(3),      SCLASS(4),      SCLASS(5),      SCLASS(6),
     SCLASS(7),      SCLASS(8),      SCLASS(9),      SCLASS(10),     SCLASS(11),     SCLASS(12),     SCLASS(13),
     SCLASS(14),     SCLASS(15),     SCLASS(16),     SCLASS(17),     SCLASS(18),     SCLASS(19),     SCLASS(20),
@@ -500,7 +497,7 @@ static size_t os_map_granularity;
 static size_t os_page_size;
 
 static
-void heap_page_free_decommit(BeHeap *heap, uint32_t page_type, uint32_t page_retain_count);
+void heap_page_free_decommit(BeHeapInternal *heap, uint32_t page_type, uint32_t page_retain_count);
 
 //! Get the size class from given size in bytes for tiny blocks (below 16 times the minimum granularity)
 static inline
@@ -540,7 +537,7 @@ uint32_t get_size_class(size_t size)
 }
 
 static inline
-page_type_t get_page_type(uint32_t size_class)
+PageType get_page_type(uint32_t size_class)
 {
 	if (size_class < SMALL_SIZE_CLASS_COUNT) {
 		return PAGE_SMALL;
@@ -569,7 +566,7 @@ size_t get_page_aligned_size(size_t size)
 ///
 //////
 
-void *ReserveMoreHeap(BeHeap *heap, size_t size, size_t alignment, size_t *mapped_size)
+void *ReserveMoreHeap(BeHeapInternal *heap, size_t size, size_t alignment, size_t *mapped_size)
 {
 	assert(((uptr)heap->mark & (alignment - 1)) == 0);
 	if (size & (alignment - 1)) {
@@ -581,20 +578,20 @@ void *ReserveMoreHeap(BeHeap *heap, size_t size, size_t alignment, size_t *mappe
 	return addr;
 }
 
-void ShrinkHeap(BeHeap *heap, void *address, size_t size)
+void ShrinkHeap(BeHeapInternal *heap, void *address, size_t size)
 {
 	assert((uptr)address + size == (uptr)heap->mark);
 	heap->mark -= size;
 }
 
-void CommitRegion(BeHeap *heap, void *address, size_t size)
+void CommitRange(BeHeapInternal *heap, void *address, size_t size)
 {
 	(void)heap;
 	void *ok = VirtualAlloc(address, size, MEM_COMMIT, PAGE_READWRITE);
 	assert(ok);
 }
 
-void DecommitRegion(BeHeap *heap, void *address, size_t size)
+void DecommitRange(BeHeapInternal *heap, void *address, size_t size)
 {
 	(void)heap;
 	i32 ok = VirtualFree(address, size, MEM_DECOMMIT);
@@ -636,26 +633,26 @@ int page_is_thread_heap(HeapPage *page)
 }
 
 static inline
-block_t* page_block_start(HeapPage *page)
+Block *page_block_start(HeapPage *page)
 {
 	return pointer_offset(page, PAGE_HEADER_SIZE);
 }
 
 static inline
-block_t* page_block(HeapPage *page, uint32_t block_index)
+Block *page_block(HeapPage *page, uint32_t block_index)
 {
 	return pointer_offset(page, PAGE_HEADER_SIZE + (page->block_size * block_index));
 }
 
 static inline
-uint32_t page_block_index(HeapPage *page, block_t* block)
+uint32_t page_block_index(HeapPage *page, Block *block)
 {
-	block_t* block_first = page_block_start(page);
+	Block *block_first = page_block_start(page);
 	return (uint32_t)pointer_diff(block, block_first) / page->block_size;
 }
 
 static inline
-uint32_t page_block_from_thread_free_list(HeapPage *page, uint64_t token, block_t **block)
+uint32_t page_block_from_thread_free_list(HeapPage *page, uint64_t token, Block **block)
 {
 	uint32_t block_index = (uint32_t)(token & 0xFFFFFFFFULL);
 	uint32_t list_count = (uint32_t)((token >> 32ULL) & 0xFFFFFFFFULL);
@@ -671,7 +668,7 @@ uint64_t page_block_to_thread_free_list(HeapPage *page, uint32_t block_index, ui
 }
 
 static inline
-block_t* page_block_realign(HeapPage *page, block_t* block)
+Block *page_block_realign(HeapPage *page, Block *block)
 {
 	void *blocks_start = page_block_start(page);
 	uint32_t block_offset = (uint32_t)pointer_diff(block, blocks_start);
@@ -679,9 +676,9 @@ block_t* page_block_realign(HeapPage *page, block_t* block)
 }
 
 static
-block_t* page_get_local_free_block(HeapPage *page)
+Block *page_get_local_free_block(HeapPage *page)
 {
-	block_t* block = page->local_free;
+	Block *block = page->local_free;
 	page->local_free = block->next;
 	--page->local_free_count;
 	++page->block_used;
@@ -695,19 +692,19 @@ void page_decommit_memory_pages(HeapPage *page) {
 	}
 	void *extra_page = pointer_offset(page, global_config.page_size);
 	size_t extra_page_size = page_get_size(page) - global_config.page_size;
-	DecommitRegion(page->heap, extra_page, extra_page_size);
+	DecommitRange(HEAPOF(page), extra_page, extra_page_size);
 	page->is_decommitted = 1;
 }
 
 static inline
-void page_commit_memory_pages(BeHeap *heap, HeapPage *page)
+void page_commit_memory_pages(BeHeapInternal *heap, HeapPage *page)
 {
 	if (!page->is_decommitted) {
 		return;
 	}
 	void *extra_page = pointer_offset(page, global_config.page_size);
 	size_t extra_page_size = page_get_size(page) - global_config.page_size;
-	CommitRegion(heap, extra_page, extra_page_size);
+	CommitRange(heap, extra_page, extra_page_size);
 	page->is_decommitted = 0;
 #if !defined(__APPLE__)
 	// When page is recommitted, the blocks in the second memory page and forward
@@ -724,7 +721,7 @@ void page_available_to_free(HeapPage *page)
 {
 	rpmalloc_assert(page->is_full == 0, "Page full flag internal failure");
 	rpmalloc_assert(page->is_decommitted == 0, "Page decommitted flag internal failure");
-	BeHeap *heap = page->heap;
+	BeHeapInternal *heap = HEAPOF(page);
 	if (heap->page_available[page->size_class] == page) {
 		heap->page_available[page->size_class] = page->next;
 	} else {
@@ -746,7 +743,7 @@ static
 void page_full_to_available(HeapPage *page) {
 	rpmalloc_assert(page->is_full == 1, "Page full flag internal failure");
 	rpmalloc_assert(page->is_decommitted == 0, "Page decommitted flag internal failure");
-	BeHeap *heap = page->heap;
+	BeHeapInternal *heap = HEAPOF(page);
 	page->next = heap->page_available[page->size_class];
 	if (page->next) {
 		page->next->prev = page;
@@ -759,13 +756,12 @@ void page_full_to_available(HeapPage *page) {
 }
 
 static
-void page_full_to_free_on_new_heap(HeapPage *page, BeHeap *heap)
+void page_full_to_free_on_new_heap(HeapPage *page, BeHeapInternal *heap)
 {
 	rpmalloc_assert(page->is_full == 1, "Page full flag internal failure");
 	rpmalloc_assert(page->is_decommitted == 0, "Page decommitted flag internal failure");
 	page->is_full = 0;
 	page->is_free = 1;
-	page->heap = heap;
 	atomic_store_explicit(&page->thread_free, 0, memory_order_release);
 	page->next = heap->page_free[page->page_type];
 	heap->page_free[page->page_type] = page;
@@ -776,7 +772,7 @@ void page_full_to_free_on_new_heap(HeapPage *page, BeHeap *heap)
 
 static void
 page_available_to_full(HeapPage *page) {
-	BeHeap *heap = page->heap;
+	BeHeapInternal *heap = HEAPOF(page);
 	if (heap->page_available[page->size_class] == page) {
 		heap->page_available[page->size_class] = page->next;
 	} else {
@@ -791,7 +787,7 @@ page_available_to_full(HeapPage *page) {
 }
 
 static inline
-void page_put_local_free_block(HeapPage *page, block_t* block)
+void page_put_local_free_block(HeapPage *page, Block *block)
 {
 	block->next = page->local_free;
 	page->local_free = block;
@@ -820,13 +816,13 @@ void page_adopt_thread_free_block_list(HeapPage *page)
 }
 
 static NOINLINE
-void page_put_thread_free_block(HeapPage *page, block_t* block)
+void page_put_thread_free_block(HeapPage *page, Block *block)
 {
 	atomic_thread_fence(memory_order_acquire);
 	if (page->is_full) {
 		// Page is full, put the block in the heap thread free list instead, otherwise
 		// the heap will not pick up the free blocks until a thread local free happens
-		BeHeap *heap = page->heap;
+		BeHeapInternal *heap = HEAPOF(page);
 		uintptr_t prev_head = atomic_load_explicit(&heap->thread_free[page->page_type], memory_order_relaxed);
 		block->next = (void*)prev_head;
 		while (!atomic_compare_exchange_weak_explicit(&heap->thread_free[page->page_type], &prev_head, (uintptr_t)block,
@@ -853,7 +849,7 @@ static
 void page_push_local_free_to_heap(HeapPage *page)
 {
 	// Push the page free list as the fast track list of free blocks for heap
-	page->heap->local_free[page->size_class] = page->local_free;
+	HEAPOF(page)->local_free[page->size_class] = page->local_free;
 	page->block_used += page->local_free_count;
 	page->local_free = 0;
 	page->local_free_count = 0;
@@ -863,7 +859,7 @@ static NOINLINE
 void *page_initialize_blocks(HeapPage *page)
 {
 	rpmalloc_assert(page->block_initialized < page->block_count, "Block initialization internal failure");
-	block_t* block = page_block(page, page->block_initialized);
+	Block *block = page_block(page, page->block_initialized);
 	++page->block_initialized;
 	++page->block_used;
 
@@ -871,9 +867,9 @@ void *page_initialize_blocks(HeapPage *page)
 		// Link up until next memory page in free list
 		void *memory_page_start = (void*)((uintptr_t)block & ~(uintptr_t)(global_config.page_size - 1));
 		void *memory_page_next = pointer_offset(memory_page_start, global_config.page_size);
-		block_t* free_block = pointer_offset(block, page->block_size);
-		block_t* first_block = free_block;
-		block_t* last_block = free_block;
+		Block *free_block = pointer_offset(block, page->block_size);
+		Block *first_block = free_block;
+		Block *last_block = free_block;
 		uint32_t list_count = 0;
 		uint32_t max_list_count = page->block_count - page->block_initialized;
 		while (((void*)free_block < memory_page_next) && (list_count < max_list_count)) {
@@ -896,7 +892,7 @@ void *page_initialize_blocks(HeapPage *page)
 static inline RPMALLOC_ALLOCATOR
 void *page_allocate_block(HeapPage *page)
 {
-	block_t* block = (page->local_free != 0) ? page_get_local_free_block(page) : 0;
+	Block *block = (page->local_free != 0) ? page_get_local_free_block(page) : 0;
 	if (unlikely(block == 0)) {
 		if (atomic_load_explicit(&page->thread_free, memory_order_acquire) != 0) {
 			page_adopt_thread_free_block_list(page);
@@ -908,7 +904,7 @@ void *page_allocate_block(HeapPage *page)
 	}
 
 	rpmalloc_assert(page->block_used <= page->block_count, "Page block use counter out of sync");
-	if (page->local_free && !page->heap->local_free[page->size_class]) {
+	if (page->local_free && !HEAPOF(page)->local_free[page->size_class]) {
 		page_push_local_free_to_heap(page);
 	}
 
@@ -945,18 +941,17 @@ HeapPage *span_allocate_page(HeapSpan *span)
 {
 	// Allocate path, initialize a new chunk of memory for a page in the given span
 	rpmalloc_assert(span->page_initialized < span->page_count, "Page initialization internal failure");
-	BeHeap *heap = span->heap;
+	BeHeapInternal *heap = HEAPOF(span);
 	HeapPage *page = pointer_offset(span, span->page_size * span->page_initialized);
 
 	// The first page is always committed on initial span map of memory
 	if (span->page_initialized) {
-		CommitRegion(heap, page, span->page_size);
+		CommitRange(heap, page, span->page_size);
 	}
 	++span->page_initialized;
 
 	page->page_type = span->page_type;
 	page->is_zero = 1;
-	page->heap = heap;
 	rpmalloc_assert(page_is_thread_heap(page), "Page owner thread mismatch");
 
 	if (span->page_initialized == span->page_count) {
@@ -975,7 +970,7 @@ static NOINLINE
 void span_deallocate_block(HeapSpan *span, HeapPage *page, void *block)
 {
 	if (unlikely(page->page_type == PAGE_HUGE)) {
-		ShrinkHeap(span->heap, span, span->mapped_size);
+		ShrinkHeap(HEAPOF(span), span, span->mapped_size);
 		return;
 	}
 
@@ -1000,13 +995,13 @@ void span_deallocate_block(HeapSpan *span, HeapPage *page, void *block)
 //////
 
 static inline
-HeapSpan *block_get_span(block_t* block)
+HeapSpan *block_get_span(Block *block)
 {
 	return (HeapSpan *)((uintptr_t)block & SPAN_MASK);
 }
 
 static inline
-void block_deallocate(block_t* block)
+void block_deallocate(Block *block)
 {
 	HeapSpan *span = (HeapSpan *)((uintptr_t)block & SPAN_MASK);
 	HeapPage *page = span_get_page_from_block(span, block);
@@ -1032,7 +1027,7 @@ void block_deallocate(block_t* block)
 }
 
 static inline
-size_t block_usable_size(block_t* block)
+size_t block_usable_size(Block *block)
 {
 	HeapSpan *span = (HeapSpan *)((uintptr_t)block & SPAN_MASK);
 	if (likely(span->page_type <= PAGE_LARGE)) {
@@ -1051,7 +1046,7 @@ size_t block_usable_size(block_t* block)
 //////
 
 static
-void heap_page_free_decommit(BeHeap *heap, uint32_t page_type, uint32_t page_retain_count)
+void heap_page_free_decommit(BeHeapInternal *heap, uint32_t page_type, uint32_t page_retain_count)
 {
 	HeapPage *page = heap->page_free[page_type];
 	while (page && page_retain_count) {
@@ -1066,7 +1061,7 @@ void heap_page_free_decommit(BeHeap *heap, uint32_t page_type, uint32_t page_ret
 }
 
 static inline
-void heap_make_free_page_available(BeHeap *heap, uint32_t size_class, HeapPage *page)
+void heap_make_free_page_available(BeHeapInternal *heap, uint32_t size_class, HeapPage *page)
 {
 	page->size_class = size_class;
 	page->block_size = global_size_class[size_class].block_size;
@@ -1079,7 +1074,6 @@ void heap_make_free_page_available(BeHeap *heap, uint32_t size_class, HeapPage *
 	page->is_free = 0;
 	page->has_aligned_block = 0;
 	page->generic_free = 0;
-	page->heap = heap;
 	HeapPage *head = heap->page_available[size_class];
 	page->next = head;
 	page->prev = 0;
@@ -1093,7 +1087,7 @@ void heap_make_free_page_available(BeHeap *heap, uint32_t size_class, HeapPage *
 
 //! Find or allocate a span for the given page type with the given size class
 static inline
-HeapSpan *heap_get_span(BeHeap *heap, page_type_t page_type)
+HeapSpan *heap_get_span(BeHeapInternal *heap, PageType page_type)
 {
 	// Fast path, available span for given page type
 	if (likely(heap->span_partial[page_type] != 0)) {
@@ -1120,8 +1114,7 @@ HeapSpan *heap_get_span(BeHeap *heap, page_type_t page_type)
 			page_size = LARGE_PAGE_SIZE;
 			page_address_mask = LARGE_PAGE_MASK;
 		}
-		CommitRegion(heap, span, page_size);
-		span->heap = heap;
+		CommitRange(heap, span, page_size);
 		span->page_type = page_type;
 		span->page_count = page_count;
 		span->page_size = page_size;
@@ -1135,15 +1128,15 @@ HeapSpan *heap_get_span(BeHeap *heap, page_type_t page_type)
 }
 
 static
-HeapPage *heap_get_page(BeHeap *heap, uint32_t size_class);
+HeapPage *heap_get_page(BeHeapInternal *heap, uint32_t size_class);
 
 static
-void block_deallocate(block_t* block);
+void block_deallocate(Block *block);
 
 static
-HeapPage *heap_get_page_generic(BeHeap *heap, uint32_t size_class)
+HeapPage *heap_get_page_generic(BeHeapInternal *heap, uint32_t size_class)
 {
-	page_type_t page_type = get_page_type(size_class);
+	PageType page_type = get_page_type(size_class);
 
 	// Check if there is a free page from multithreaded deallocations
 	uintptr_t block_mt = atomic_load_explicit(&heap->thread_free[page_type], memory_order_acquire);
@@ -1152,9 +1145,9 @@ HeapPage *heap_get_page_generic(BeHeap *heap, uint32_t size_class)
 		                                              memory_order_relaxed)) {
 			wait_spin();
 		}
-		block_t* block = (void*)block_mt;
+		Block *block = (void*)block_mt;
 		while (block) {
-			block_t* next_block = block->next;
+			Block *next_block = block->next;
 			block_deallocate(block);
 			block = next_block;
 		}
@@ -1190,7 +1183,7 @@ HeapPage *heap_get_page_generic(BeHeap *heap, uint32_t size_class)
 
 //! Find or allocate a page for the given size class
 static
-HeapPage *heap_get_page(BeHeap *heap, uint32_t size_class)
+HeapPage *heap_get_page(BeHeapInternal *heap, uint32_t size_class)
 {
 	// Fast path, available page for given size class
 	HeapPage *page = heap->page_available[size_class];
@@ -1202,10 +1195,10 @@ HeapPage *heap_get_page(BeHeap *heap, uint32_t size_class)
 
 //! Pop a block from the heap local free list
 static inline RPMALLOC_ALLOCATOR
-void *heap_pop_local_free(BeHeap *heap, uint32_t size_class)
+void *heap_pop_local_free(BeHeapInternal *heap, uint32_t size_class)
 {
-	block_t** free_list = heap->local_free + size_class;
-	block_t* block = *free_list;
+	Block** free_list = heap->local_free + size_class;
+	Block *block = *free_list;
 	if (likely(block != 0)) {
 		*free_list = block->next;
 	}
@@ -1214,7 +1207,7 @@ void *heap_pop_local_free(BeHeap *heap, uint32_t size_class)
 
 //! Generic allocation path from heap pages, spans or new mapping
 static NOINLINE RPMALLOC_ALLOCATOR
-void *heap_allocate_block_small_to_large(BeHeap *heap, uint32_t size_class)
+void *heap_allocate_block_small_to_large(BeHeapInternal *heap, uint32_t size_class)
 {
 	HeapPage *page = heap_get_page(heap, size_class);
 	if (likely(page != 0)) {
@@ -1225,21 +1218,19 @@ void *heap_allocate_block_small_to_large(BeHeap *heap, uint32_t size_class)
 
 //! Generic allocation path from heap pages, spans or new mapping
 static NOINLINE RPMALLOC_ALLOCATOR
-void *heap_allocate_block_huge(BeHeap *heap, size_t size)
+void *heap_allocate_block_huge(BeHeapInternal *heap, size_t size)
 {
 	size_t alloc_size = get_page_aligned_size(size + SPAN_HEADER_SIZE);
 	size_t mapped_size;
 	void *block = ReserveMoreHeap(heap, alloc_size, SPAN_SIZE, &mapped_size);
 	if (block) {
 		HeapSpan *span = block;
-		CommitRegion(heap, span, alloc_size);
-		span->heap = heap;
+		CommitRange(heap, span, alloc_size);
 		span->page_type = PAGE_HUGE;
 		span->page_size = (uint32_t)global_config.page_size;
 		span->page_count = (uint32_t)(alloc_size / global_config.page_size);
 		span->page_address_mask = LARGE_PAGE_MASK;
 		span->mapped_size = mapped_size;
-		span->page.heap = heap;
 		span->page.is_full = 1;
 		span->page.generic_free = 1;
 		span->page.page_type = PAGE_HUGE;
@@ -1253,11 +1244,11 @@ void *heap_allocate_block_huge(BeHeap *heap, size_t size)
 }
 
 static RPMALLOC_ALLOCATOR NOINLINE
-void *heap_allocate_block_generic(BeHeap *heap, size_t size)
+void *heap_allocate_block_generic(BeHeapInternal *heap, size_t size)
 {
 	uint32_t size_class = get_size_class(size);
 	if (likely(size_class < SIZE_CLASS_COUNT)) {
-		block_t* block = heap_pop_local_free(heap, size_class);
+		Block *block = heap_pop_local_free(heap, size_class);
 		if (likely(block != 0)) {
 			// Fast track with small block available in heap level local free list
 			return block;
@@ -1271,11 +1262,11 @@ void *heap_allocate_block_generic(BeHeap *heap, size_t size)
 
 //! Find or allocate a block of the given size
 static inline RPMALLOC_ALLOCATOR
-void *heap_allocate_block(BeHeap *heap, size_t size)
+void *heap_allocate_block(BeHeapInternal *heap, size_t size)
 {
 	if (size <= (SMALL_GRANULARITY * 64)) {
 		uint32_t size_class = get_size_class_tiny(size);
-		block_t* block = heap_pop_local_free(heap, size_class);
+		Block *block = heap_pop_local_free(heap, size_class);
 		if (likely(block != 0)) {
 			// Fast track with small block available in heap level local free list
 			return block;
@@ -1285,7 +1276,7 @@ void *heap_allocate_block(BeHeap *heap, size_t size)
 }
 
 static RPMALLOC_ALLOCATOR
-void *heap_allocate_block_aligned(BeHeap *heap, size_t alignment, size_t size)
+void *heap_allocate_block_aligned(BeHeapInternal *heap, size_t alignment, size_t size)
 {
 	assert(alignment < RPMALLOC_MAX_ALIGNMENT);
 	assert((size + alignment) >= size);
@@ -1295,7 +1286,7 @@ void *heap_allocate_block_aligned(BeHeap *heap, size_t alignment, size_t size)
 	}
 
 	size_t align_mask = alignment - 1;
-	block_t* block = heap_allocate_block(heap, size + alignment);
+	Block *block = heap_allocate_block(heap, size + alignment);
 	if ((uintptr_t)block & align_mask) {
 		block = (void*)(((uintptr_t)block & ~(uintptr_t)align_mask) + alignment);
 		// Mark as having aligned blocks
@@ -1308,7 +1299,7 @@ void *heap_allocate_block_aligned(BeHeap *heap, size_t alignment, size_t size)
 }
 
 static
-void *heap_reallocate_block(BeHeap *heap, void *block, size_t size, size_t old_size, unsigned int flags)
+void *heap_reallocate_block(BeHeapInternal *heap, void *block, size_t size, size_t old_size, unsigned int flags)
 {
 	if (block) {
 		// Grab the span using guaranteed span alignment
@@ -1368,7 +1359,7 @@ void *heap_reallocate_block(BeHeap *heap, void *block, size_t size, size_t old_s
 }
 
 static
-void *heap_reallocate_block_aligned(BeHeap *heap, void *block, size_t alignment, size_t size, size_t old_size,
+void *heap_reallocate_block_aligned(BeHeapInternal *heap, void *block, size_t alignment, size_t size, size_t old_size,
                               unsigned int flags)
 {
 	if (alignment <= SMALL_GRANULARITY) {
@@ -1398,7 +1389,7 @@ void *heap_reallocate_block_aligned(BeHeap *heap, void *block, size_t alignment,
 }
 
 static
-void heap_free_all(BeHeap *heap)
+void heap_free_all(BeHeapInternal *heap)
 {
 	for (int itype = 0; itype < 3; ++itype) {
 		HeapSpan *span = heap->span_partial[itype];
@@ -1536,39 +1527,55 @@ const rpmalloc_config_t *rpmalloc_config(void)
 	return &global_config;
 }
 
-void BeInitHeap(BeHeap *heap)
+_Static_assert(sizeof(BeHeapInternal) < 64*1024);
+
+BeHeap *BeCreateHeap(void)
 {
-	size_t align = 256ull * 1024 * 1024;
-	u8 *base = VirtualAlloc(NULL, 4ull * 1024 * 1024 * 1024 + align, MEM_RESERVE, PAGE_NOACCESS);
-	if ((uptr)base & (align-1)) {
-		base = (u8 *)(((uptr)base & ~(align-1)) + align);
-	}
-	heap->mark = base;
+	// memory returned by VirtualAlloc is zero initialized
+	u8 *base = VirtualAlloc(NULL, BE_MAX_HEAP + BE_HEAP_ALIGN, MEM_RESERVE, PAGE_NOACCESS);
+	u8 *aligned = (u8 *)(((uptr)base & ~(BE_HEAP_ALIGN-1)) + BE_HEAP_ALIGN);
+	// Note: guaranteed to have enough room between `base` and `aligned` for sizeof(BeHeapInternal)
+	// proof: we map 8 GiB. if `base` falls on a 4 GiB boundary, `aligned` is the upper half, so we have 4 GiB below us.
+	// if `base` doesn't fall on a 4 GiB boundary, it has to fall on at least a 64 KiB boundary because of the granularity
+	// of VirtualAlloc. in the smallest case, `base` is 64 KiB before a 4 GiB boundary, so (aligned - base) is 64 KiB.
+	// sizeof(BeHeapInternal) is less than 64 KiB.
+	BeHeapInternal *heap = &((BeHeapInternal *)aligned)[-1];
+	void *ok = VirtualAlloc(heap, sizeof(BeHeapInternal), MEM_COMMIT, PAGE_READWRITE);
+	assert(ok != NULL);
+	heap->base = base;
+	heap->mark = aligned;
+	return (BeHeap *)aligned;
+}
+
+void BeDestroyHeap(BeHeap *heap)
+{
+	i32 ok = VirtualFree(heap[-1].base, 0, MEM_RELEASE);
+	assert(ok);
 }
 
 RPMALLOC_ALLOCATOR
 void *rpmalloc_heap_alloc(BeHeap *heap, size_t size)
 {
-	return heap_allocate_block(heap, size);
+	return heap_allocate_block(&heap[-1], size);
 }
 
 RPMALLOC_ALLOCATOR
 void *rpmalloc_heap_aligned_alloc(BeHeap *heap, size_t alignment, size_t size)
 {
-	return heap_allocate_block_aligned(heap, alignment, size);
+	return heap_allocate_block_aligned(&heap[-1], alignment, size);
 }
 
 RPMALLOC_ALLOCATOR
 void *rpmalloc_heap_realloc(BeHeap *heap, void *ptr, size_t size, unsigned int flags)
 {
-	return heap_reallocate_block(heap, ptr, size, 0, flags);
+	return heap_reallocate_block(&heap[-1], ptr, size, 0, flags);
 }
 
 RPMALLOC_ALLOCATOR
 void *rpmalloc_heap_aligned_realloc(BeHeap *heap, void *ptr, size_t alignment, size_t size, unsigned int flags)
 {
 	assert(size + alignment >= size);
-	return heap_reallocate_block_aligned(heap, ptr, alignment, size, 0, flags);
+	return heap_reallocate_block_aligned(&heap[-1], ptr, alignment, size, 0, flags);
 }
 
 void rpmalloc_heap_free(BeHeap *heap, void *ptr)
@@ -1580,16 +1587,7 @@ void rpmalloc_heap_free(BeHeap *heap, void *ptr)
 //! Free all memory allocated by the heap
 void rpmalloc_heap_free_all(BeHeap *heap)
 {
-	heap_free_all(heap);
-}
-
-BeHeap *rpmalloc_get_heap_for_ptr(void *ptr)
-{
-	// Grab the span, and then the heap from the span
-	HeapSpan *span = (HeapSpan *)((uintptr_t)ptr & SPAN_MASK);
-	if (span)
-		return span_get_page_from_block(span, ptr)->heap;
-	return 0;
+	heap_free_all(&heap[-1]);
 }
 
 #pragma clang diagnostic pop

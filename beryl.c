@@ -626,8 +626,7 @@ void mainCRTStartup(void)
 	CompilerState cs = {0};
 	cs.fs = fs;
 	cs.arenanext = cs.arenabase = VirtualAlloc(NULL, BE_COMPILER_ARENA_Z, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-	BeHeap heap = {0};
-	cs.heap = &heap;
+	cs.heap = BeCreateHeap();
 
 	if (SetJump(cs.exh)) {
 		PutLine(&stdout, "error, ", cs.err);
@@ -699,5 +698,6 @@ void mainCRTStartup(void)
 
 	DO(funci, PrintFun(funcs[i]));
 
+	BeDestroyHeap(cs.heap);
 	ExitProcess(0);
 }

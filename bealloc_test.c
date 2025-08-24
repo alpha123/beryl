@@ -4,50 +4,6 @@
 
 struct IoBuf *stdout;
 
-void *bt_memory_map(BeHeap *heap, size_t size, size_t alignment, size_t *offset, size_t *mapped_size)
-{
-	assert(((uptr)heap->mark & (alignment - 1)) == 0);
-	void *addr = heap->mark;
-	*offset = 0;
-	*mapped_size = size;
-	heap->mark += size;
-	PutLine(stdout, "memory_map: size: ", size, ", alignment: ", alignment, ", returned offset: ", *offset, ", returned mapped_size: ", *mapped_size, ", returned addr: ", addr);
-	return addr;
-}
-
-void bt_memory_commit(BeHeap *heap, void *address, size_t size)
-{
-	PutLine(stdout, "memory_commit: addr: ", address, ", size: ", size);
-	//os_mcommit(address, size);
-	void *region = VirtualAlloc(address, size, MEM_COMMIT, PAGE_READWRITE);
-	assert(region != NULL);
-}
-
-void bt_memory_decommit(BeHeap *heap, void *address, size_t size)
-{
-	PutLine(stdout, "memory_decommit: addr: ", address, ", size: ", size);
-	os_mdecommit(address, size);
-}
-
-void bt_memory_unmap(BeHeap *heap, void *address, size_t offset, size_t mapped_size)
-{
-	PutLine(stdout, "memory_unmap: addr: ", address, ", offset: ", offset, ", mapped_size: ", mapped_size);
-	assert(offset == 0);
-	if ((uptr)address + mapped_size == (uptr)heap->mark) {
-		heap->mark -= mapped_size;
-		PutLine(stdout, "unmap ok");
-	} else {
-		PutLine(stdout, "didn't actually unmap");
-	}
-}
-
-struct rpmalloc_interface_t memfuncs = {
-	.memory_map = bt_memory_map,
-	.memory_commit = bt_memory_commit,
-	.memory_decommit = bt_memory_decommit,
-	.memory_unmap = bt_memory_unmap
-};
-
 void mainCRTStartup(void)
 {
 	ssz sizes[] = {
@@ -87,28 +43,24 @@ void mainCRTStartup(void)
 	struct IoBuf _stdout = {.cap = ssizeof(buf), .b = buf, .h = GetStdHandle((DWORD)-11), .n = 0, .err = 0};
 	stdout = &_stdout;
 
-	BeHeap heap = {0};
-	size_t align = 256ull*1024ull*1024ull;
-	heap.mark = VirtualAlloc(NULL, 4ull*1024ull*1024ull*1024ull + align, MEM_RESERVE, PAGE_NOACCESS);
-	if ((uptr)heap.mark & (align-1)) {
-		heap.mark = (u8 *)(((uptr)heap.mark & ~(align-1)) + align);
-	}
-	rpmalloc_initialize(&memfuncs);
+	rpmalloc_initialize();
+	BeHeap *heap = BeCreateHeap();
 	for (ix i = 0; i < countof(sizes); ++i) {
-		u8 *obj = rpmalloc_heap_alloc(&heap, sizes[i]);
+		u8 *obj = rpmalloc_heap_alloc(heap, sizes[i]);
 		for (ix j = 0; j < sizes[i]; ++j) {
 			obj[j] = (u8)j;
 		}
 		PutLine(stdout, "5th element of ", sizes[i], ": ", obj[5]);
-		rpmalloc_heap_free(&heap, obj);
+		rpmalloc_heap_free(heap, obj);
 	}
 	PutLine(stdout, "------------------");
 	for (ix i = 0; i < countof(sizes); ++i) {
-		rpmalloc_heap_alloc(&heap, sizes[i]);
+		rpmalloc_heap_alloc(heap, sizes[i]);
 	}
-	rpmalloc_heap_free_all(&heap);
+	rpmalloc_heap_free_all(heap);
 	PutLine(stdout, "ok");
 	char c[16]; DWORD read;
 	ReadFile(GetStdHandle((DWORD)-10), c, sizeof(c), &read, NULL);
+	BeDestroyHeap(heap);
 	ExitProcess(0);
 }
