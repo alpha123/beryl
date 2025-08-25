@@ -6,11 +6,11 @@
 
 #define STRINGIFY_ENUM(x,...) case x: return $S(sizeof(#x)-1,#x);
 
-typedef enum { EOK, EMEM, EBADTOKEN, EPARSEERROR, EBCTOOLONG, ETOOMANYLOCALS, ETOOMANYCONST, EREDECL, ETYPERR } Error;
+typedef enum { EOK, EMEM, EBADTOKEN, EPARSEERROR, EBCTOOLONG, ETOOMANYLOCALS, ETOOMANYCONST, EREDECL, ETYPERR } BeError;
 
 #define LIST_TOKEN_TYPES(X) \
 	X(TEOF) \
-	X(TINVALID) X(TINT) X(TATOM) X(TIDENT) \
+	X(TINVALID) X(TNL) X(TINT) X(TATOM) X(TIDENT) \
 	X(TDO) X(TEND) X(TFUN) X(TIF) X(TTHEN) X(TWHILE) \
 	X(TCOMMA) X(TLPAREN) X(TRPAREN) \
 	X(TPLUS) X(TMINUS) X(TSTAR) X(TPERCENT) X(TEQ) X(TASSIGN) X(TEQEQ)
@@ -41,7 +41,7 @@ typedef struct {
 
 i32 IsWhitespace(u8 c)
 {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+	return c == ' ' || c == '\t';
 }
 
 i32 IsDigit(u8 c)
@@ -70,6 +70,10 @@ ssz ReadToken(ssz n, const u8 s[n], Token *t)
 #define YIELD(tk) t->k = (tk); return i+1;
 	switch (s[i])
 	{
+	case '\n': case '\r':
+		while (s[++i] == '\n' || s[i] == '\r');
+		t->k = TNL;
+		return i;
 	case ',': YIELD(TCOMMA);
 	case '(': YIELD(TLPAREN);
 	case ')': YIELD(TRPAREN);
@@ -155,13 +159,23 @@ __attribute__((always_inline))
 i32 BeToInt(BeValue v)
 {
 	assert((v & BE_TAG_MASK) == BE_TAG_INT);
-	return v & ~BE_TAG_INT;
+	struct { i32 x : 29; } s;
+	return (s.x = v);  // sign extend
 }
 
 __attribute__((always_inline))
-BeValue BeFromFloat(BeHeap heap, float f)
+BeValue BeFromFloat(BeHeap *heap, float f)
 {
-	
+	assert(0);  // TODO
+	return 0;
+}
+
+__attribute__((always_inline))
+float BeToFloat(BeValue v)
+{
+	// TODO boxnums
+	assert((v >> BE_IMMFLOAT_CHECK_SHIFT) * 2 == BE_IMMFLOAT_CHECK_CONST);
+	return (float)__builtin_rotateright32(v,1);
 }
 
 enum { OP_FMT_A, OP_FMT_AK, OP_FMT_ABC, OP_FMT_AC };
@@ -261,6 +275,8 @@ typedef struct FunctionState {
 	Instr bcbase[];
 } FunctionState;
 
+typedef enum __attribute__((flag_enum)) { CS_IGNORE_NEWLINES = 1 << 0 } CSFlags;
+
 typedef struct {
 	JumpBuf exh;
 	Token t;
@@ -270,10 +286,11 @@ typedef struct {
 	u8 *arenanext;
 	BeHeap *heap;
 	FunctionState *fs;
-	Error err;
+	BeError err;
+	CSFlags flags;
 } CompilerState;
 
-_Noreturn void Raise(CompilerState *cs, Error err)
+_Noreturn void Raise(CompilerState *cs, BeError err)
 {
 	cs->err = err;
 	Jump(cs->exh);
@@ -390,6 +407,7 @@ void Advance(CompilerState *cs)
 
 void Consume(CompilerState *cs, TokenType expect)
 {
+	while (cs->t.k == TNL) Advance(cs);
 	if (cs->t.k != expect) Raise(cs, EPARSEERROR);
 	Advance(cs);
 }
@@ -461,7 +479,7 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 				Raise(cs, EREDECL);
 			}
 			++nparams;
-		} while (cs->t.k == TCOMMA && (Advance(cs),1));
+		} while (cs->t.k == TCOMMA && (Advance(cs),1));  // TODO cant have newlines between arguments… whatever for now
 	}
 	Consume(cs, TRPAREN);
 	AllocReg(cs);
@@ -486,9 +504,18 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 	return (ValueDesc){.k = VCONST, .constidx = ki};
 }
 
-ValueDesc ParseParens(CompilerState *cs, Token *_t, i32 dst)
+ValueDesc ParseNewLine(CompilerState *cs, Token *_t, i32 dst)
 {
 	ValueDesc v = Expression(cs, 0, dst);
+	return v;
+}
+
+ValueDesc ParseParens(CompilerState *cs, Token *_t, i32 dst)
+{
+	CSFlags flags = cs->flags;
+	cs->flags |= CS_IGNORE_NEWLINES;
+	ValueDesc v = Expression(cs, 0, dst);
+	cs->flags = flags;
 	Consume(cs, TRPAREN);
 	return v;
 }
@@ -543,6 +570,8 @@ struct {
 	ValueDesc (*led)(CompilerState *, Token *, i32, ValueDesc);
 } TOKEN_TABLE[] = {
 	[TEOF] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
+	[TINVALID] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
+	[TNL] = {.lbp = 0, .nud = ParseNewLine, .led = RaiseLedError},
 	[TINT] = {.lbp = 0, .nud = ParseInt, .led = RaiseLedError},
 	[TIDENT] = {.lbp = 0, .nud = ParseIdent, .led = RaiseLedError},
 	[TFUN] = {.lbp = 0, .nud = ParseFun, .led = RaiseLedError},
@@ -565,6 +594,17 @@ ValueDesc Expression(CompilerState *cs, i32 rbp, i32 dst)
 		Advance(cs);
 		a = TOKEN_TABLE[t.k].led(cs, &t, dst, a);
 		t = cs->t;
+	}
+	if (cs->flags & CS_IGNORE_NEWLINES) {
+		while (t.k == TNL) {
+			Advance(cs);
+			t = cs->t;
+			while (rbp < TOKEN_TABLE[t.k].lbp) {
+				Advance(cs);
+				a = TOKEN_TABLE[t.k].led(cs, &t, dst, a);
+				t = cs->t;
+			}
+		}
 	}
 	return a;
 }
@@ -629,7 +669,8 @@ void mainCRTStartup(void)
 	cs.heap = BeCreateHeap();
 
 	if (SetJump(cs.exh)) {
-		PutLine(&stdout, "error, ", cs.err);
+		struct IoBuf stdout = {.cap = ssizeof(buf), .b = buf, .h = GetStdHandle((DWORD)-11), .n = 0, .err = 0};
+		PutLine(&stdout, "error ", cs.err);
 		ExitProcess(1);
 		return;
 	}
@@ -637,6 +678,7 @@ void mainCRTStartup(void)
 	PutLine(&stdout, "hello world");
 	DWORD read;
 	if (!ReadFile(GetStdHandle((DWORD)-10), inb, sizeof(inb), &read, NULL)) {
+	struct IoBuf stdout = {.cap = ssizeof(buf), .b = buf, .h = GetStdHandle((DWORD)-11), .n = 0, .err = 0};
 		PutLine(&stdout, "error ", (u32)GetLastError());
 		ExitProcess(1);
 		return;
@@ -686,10 +728,10 @@ void mainCRTStartup(void)
 	}
 
 	void (^PrintFun)(BeFun *) = ^(BeFun *f) {
-		PutLine(&stdout, "\nfunction:");
+		PutLine((struct IoBuf *)&stdout, "\nfunction:");
 		for (ix i = 0;; ++i) {
 			Instr inst = f->bc[i];
-			Disassemble(&stdout, inst);
+			Disassemble((struct IoBuf *)&stdout, inst);
 			if ((inst & 0xff) == OP_RETURN) {
 				break;
 			}
