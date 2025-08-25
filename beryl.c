@@ -71,7 +71,7 @@ ssz ReadToken(ssz n, const u8 s[n], Token *t)
 	switch (s[i])
 	{
 	case '\n': case '\r':
-		while (s[++i] == '\n' || s[i] == '\r');
+		while (s[++i] == '\n' || s[i] == '\r' || IsWhitespace(s[i]));
 		t->k = TNL;
 		return i;
 	case ',': YIELD(TCOMMA);
@@ -278,7 +278,7 @@ typedef struct FunctionState {
 typedef enum __attribute__((flag_enum)) { CS_IGNORE_NEWLINES = 1 << 0 } CSFlags;
 
 typedef struct {
-	JumpBuf exh;
+	Exception exh;
 	Token t;
 	ssz n;
 	u8 *s;
@@ -292,8 +292,7 @@ typedef struct {
 
 _Noreturn void Raise(CompilerState *cs, BeError err)
 {
-	cs->err = err;
-	Jump(cs->exh);
+	Throw(&cs->exh, err);
 }
 
 i16 PushConstant(CompilerState *cs, BeValue constant)
@@ -668,9 +667,9 @@ void mainCRTStartup(void)
 	cs.arenanext = cs.arenabase = VirtualAlloc(NULL, BE_COMPILER_ARENA_Z, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 	cs.heap = BeCreateHeap();
 
-	if (SetJump(cs.exh)) {
-		struct IoBuf stdout = {.cap = ssizeof(buf), .b = buf, .h = GetStdHandle((DWORD)-11), .n = 0, .err = 0};
-		PutLine(&stdout, "error ", cs.err);
+	BeError err;
+	if ((err = Catch(&cs.exh))) {
+		PutLine(&stdout, "error ", err);
 		ExitProcess(1);
 		return;
 	}

@@ -193,30 +193,34 @@ void ExecDefer(void (^*b)(void)) { (*b)(); }
 
 // The returns_twice attribute very conveniently signals that we clobber everything, so we don't have to save any
 // registers besides rbp, rsp, and rip.
-typedef void *JumpBuf[3];
+typedef struct {
+	void *ip;
+	void *sp;
+	void *fp;
+} Exception;
 
-__attribute__((naked,returns_twice,sysv_abi))
-i32 SetJump(JumpBuf j)
+__attribute__((naked,sysv_abi))
+_Noreturn void Throw(Exception *e, i32 err)
 {
 	asm (
-	"mov %rbp,(%rdi)\n"
-	"lea 8(%rsp),%rax\n"
-	"mov %rax,16(%rdi)\n"
-	"mov (%rsp),%rax\n"
-	"mov %rax,24(%rdi)\n"
-	"xor %eax,%eax\n"
-	"ret"
+	"mov %esi,%eax\n"
+	"mov 16(%rdi),%rbp\n"
+	"mov 8(%rdi),%rsp\n"
+	"jmp *(%rdi)"
 	);
 }
 
-__attribute__((naked,sysv_abi))
-_Noreturn void Jump(JumpBuf j)
+__attribute__((naked,returns_twice,sysv_abi))
+i32 Catch(Exception *e)
 {
 	asm (
-	"mov $1,%eax\n"
-	"mov (%rdi),%rbp\n"
-	"mov 16(%rdi),%rsp\n"
-	"jmp *24(%rdi)"
+	"mov %rbp,16(%rdi)\n"
+	"lea 8(%rsp),%rax\n"
+	"mov %rax,8(%rdi)\n"
+	"mov (%rsp),%rax\n"
+	"mov %rax,(%rdi)\n"
+	"xor %eax,%eax\n"
+	"ret"
 	);
 }
 
