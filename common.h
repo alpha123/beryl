@@ -181,17 +181,51 @@ void ExecDefer(void (^*b)(void)) { (*b)(); }
 
 #endif
 
-// NOTE: not semantically compatible with standard <setjmp.h> functions/jmp_buf
-typedef void *JumpBuf[5];
-#define SetJump __builtin_setjmp
-#define Jump(buf) __builtin_longjmp((void **)(buf),1)
+// NOTE: It's tempting to use __builtin_setjmp and __builtin_longjmp. They almost do what we want (I think—their actual
+// semantics are obscure at best). There's a popular blog post that uses them. Unfortunately they don't actually work.
+//
+// I'm not entirely sure why this is. The assembly they generate in simple examples is very close to the below anyway.
+// Unfortunately they seem to destroy the entire stack frame for reasons as yet beyond my ken. Googling them turns up
+// compiler writers on mailing lists begging people not to use them and saying it was a mistake to expose them to user
+// code. Foolishly I did not at first honor their request, reveling in the challenge.
+//
+// Well, it's not really much more effort to just write our own anyway.
+
+// The returns_twice attribute very conveniently signals that we clobber everything, so we don't have to save any
+// registers besides rbp, rsp, and rip.
+typedef void *JumpBuf[3];
+
+__attribute__((naked,returns_twice,sysv_abi))
+i32 SetJump(JumpBuf j)
+{
+	asm (
+	"mov %rbp,(%rdi)\n"
+	"lea 8(%rsp),%rax\n"
+	"mov %rax,16(%rdi)\n"
+	"mov (%rsp),%rax\n"
+	"mov %rax,24(%rdi)\n"
+	"xor %eax,%eax\n"
+	"ret"
+	);
+}
+
+__attribute__((naked,sysv_abi))
+_Noreturn void Jump(JumpBuf j)
+{
+	asm (
+	"mov $1,%eax\n"
+	"mov (%rdi),%rbp\n"
+	"mov 16(%rdi),%rsp\n"
+	"jmp *24(%rdi)"
+	);
+}
 
 // the 3rd argument to __builtin_memcpy_inline must be a constant, and annoyingly clang doesn't recognize this
 // inside the __builtin_constant_p() branch
 #define INLINE_MEMCPY_CASE(n,dst,src) case n: __builtin_memcpy_inline((dst),(src),(n)); break;
 #define INLINE_MEMCPY_SWITCH(k,n,dst,src) do{switch((n)){REPEAT(INC(k),INLINE_MEMCPY_CASE,dst,src)}}while(0)
 
-inline __attribute__((always_inline))
+__attribute__((always_inline))
 void Copy8(ssz nbytes, u8 *dst, const u8 *src)
 {
 	if (__builtin_constant_p(nbytes) && nbytes <= 128) {
@@ -201,7 +235,7 @@ void Copy8(ssz nbytes, u8 *dst, const u8 *src)
 	}
 }
 
-inline __attribute__((always_inline))
+__attribute__((always_inline))
 void Copy16(ssz nbytes, u16 *dst, const u16 *src)
 {
 	if (__builtin_constant_p(nbytes) && nbytes <= 128) {
@@ -212,18 +246,18 @@ void Copy16(ssz nbytes, u16 *dst, const u16 *src)
 	}
 }
 
-inline __attribute__((always_inline))
+__attribute__((always_inline))
 void Copy32(ssz nbytes, u32 *dst, const u32 *src)
 {
 	if (__builtin_constant_p(nbytes) && nbytes <= 128) {
 		INLINE_MEMCPY_SWITCH(128,nbytes,dst,src);
 	} else {
 		ix count = nbytes / ssizeof(u32);
-		asm ("rep movsd" : "+D" (dst), "+S" (src), "+c" (count), "=m" (*(u32 (*)[count])dst) : "m" (*(u32 (*)[count])src) :);
+		asm ("rep movsl" : "+D" (dst), "+S" (src), "+c" (count), "=m" (*(u32 (*)[count])dst) : "m" (*(u32 (*)[count])src) :);
 	}
 }
 
-inline __attribute__((always_inline))
+__attribute__((always_inline))
 void Copy64(ssz nbytes, u64 *dst, const u64 *src)
 {
 	if (__builtin_constant_p(nbytes) && nbytes <= 128) {
@@ -243,7 +277,7 @@ void Copy64(ssz nbytes, u64 *dst, const u64 *src)
 	else Copy8((nbytes), (u8 *)(dst), (u8 *)(src)); \
 }while(0)
 
-inline __attribute__((always_inline))
+__attribute__((always_inline))
 void Fill8(ssz nbytes, u8 *buf, u8 x)
 {
 	if (__builtin_constant_p(nbytes) && nbytes <= 16) {
@@ -253,7 +287,7 @@ void Fill8(ssz nbytes, u8 *buf, u8 x)
 	}
 }
 
-inline __attribute__((always_inline))
+__attribute__((always_inline))
 void Fill16(ssz nbytes, u16 *buf, u16 x)
 {
 	ix count = nbytes / ssizeof(u16);
@@ -264,18 +298,18 @@ void Fill16(ssz nbytes, u16 *buf, u16 x)
 	}
 }
 
-inline __attribute__((always_inline))
+__attribute__((always_inline))
 void Fill32(ssz nbytes, u32 *buf, u32 x)
 {
 	ix count = nbytes / ssizeof(u32);
 	if (__builtin_constant_p(count) && count <= 16) {
 		for (ix i = 0; i < count; ++i) buf[i] = x;
 	} else {
-		asm ("rep stosd" : "+D" (buf), "+c" (count), "=m" (*(u32 (*)[count])buf) : "a" (x));
+		asm ("rep stosl" : "+D" (buf), "+c" (count), "=m" (*(u32 (*)[count])buf) : "a" (x));
 	}
 }
 
-inline __attribute__((always_inline))
+__attribute__((always_inline))
 void Fill64(ssz nbytes, u64 *buf, u64 x)
 {
 	ix count = nbytes / ssizeof(u64);
@@ -303,7 +337,7 @@ void Fill64(ssz nbytes, u64 *buf, u64 x)
 		} \
 	}while(0)
 
-inline __attribute__((always_inline))
+__attribute__((always_inline))
 i32 Eq8(ssz nbytes, const u8 *buf1, const u8 *buf2)
 {
 	i32 x;
