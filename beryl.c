@@ -6,13 +6,14 @@
 
 #define STRINGIFY_ENUM(x,...) case x: return $S(sizeof(#x)-1,#x);
 
-typedef enum { EOK, EMEM, EBADTOKEN, EPARSEERROR, EBCTOOLONG, ETOOMANYLOCALS, ETOOMANYCONST, EREDECL, ETYPERR } BeError;
+typedef enum { EOK, EMEM, EBADTOKEN, EPARSEERROR, EBCTOOLONG, ETOOMANYLOCALS, ETOOMANYCONST, EUNDEFINED, EREDECL, ETYPERR } BeError;
 
 #define LIST_TOKEN_TYPES(X) \
 	X(TEOF) \
-	X(TINVALID) X(TNL) X(TINT) X(TATOM) X(TIDENT) \
+	X(TINVALID) X(TNL) \
+	X(TINT) X(TATOM) X(TIDENT) \
 	X(TDO) X(TEND) X(TFUN) X(TIF) X(TTHEN) X(TWHILE) \
-	X(TCOMMA) X(TLPAREN) X(TRPAREN) \
+	X(TCOMMA) X(TCOLON) X(TSEMI) X(TLPAREN) X(TRPAREN) \
 	X(TPLUS) X(TMINUS) X(TSTAR) X(TPERCENT) X(TEQ) X(TASSIGN) X(TEQEQ)
 
 typedef enum { LIST_TOKEN_TYPES(ENUMERATE) } TokenType;
@@ -75,6 +76,7 @@ ssz ReadToken(ssz n, const u8 s[n], Token *t)
 		t->k = TNL;
 		return i;
 	case ',': YIELD(TCOMMA);
+	case ';': YIELD(TSEMI);
 	case '(': YIELD(TLPAREN);
 	case ')': YIELD(TRPAREN);
 	case '+': YIELD(TPLUS);
@@ -91,6 +93,8 @@ ssz ReadToken(ssz n, const u8 s[n], Token *t)
 		if (i+1 < n && s[i+1] == '=') {
 			++i;
 			YIELD(TASSIGN);
+		} else {
+			YIELD(TCOLON);
 		}
 	}
 	if (IsIdentStart(s[i])) {
@@ -364,7 +368,10 @@ typedef struct {
 	ValueKind k;
 	union {
 		Reg r;
-		i16 constidx;
+		struct {
+			i32 suggestedreg;
+			i16 constidx;
+		};
 		LocalVar *var;
 	};
 } ValueDesc;
@@ -375,14 +382,13 @@ Reg ReifyValue(CompilerState *cs, ValueDesc v, i32 reghint)
 	switch (v.k)
 	{
 	case VUNBOUND:
-		assert(0);
-		__builtin_unreachable();
+		Raise(cs, EUNDEFINED);
 		break;
 	case VREG:
 		r = v.r;
 		break;
 	case VCONST:
-		r = reghint == -1 ? AllocReg(cs) : (Reg)reghint;
+		r = reghint != -1 ? (Reg)reghint : v.suggestedreg != -1 ? (Reg)v.suggestedreg : AllocReg(cs);
 		EmitAD(cs, OP_LOADCONST, r, v.constidx);
 		break;
 	case VBOUND:
@@ -406,7 +412,7 @@ void Advance(CompilerState *cs)
 
 void Consume(CompilerState *cs, TokenType expect)
 {
-	while (cs->t.k == TNL) Advance(cs);
+	if (cs->t.k == TNL) Advance(cs);
 	if (cs->t.k != expect) Raise(cs, EPARSEERROR);
 	Advance(cs);
 }
@@ -423,10 +429,10 @@ _Noreturn ValueDesc RaiseLedError(CompilerState *cs, Token *_t, i32 _dst, ValueD
 
 ValueDesc Expression(CompilerState *cs, i32 rbp, i32 dst);
 
-ValueDesc ParseInt(CompilerState *cs, Token *t, i32 _dst)
+ValueDesc ParseInt(CompilerState *cs, Token *t, i32 dst)
 {
 	i16 idx = PushConstant(cs, BeFromInt(t->intval));
-	return (ValueDesc){.k = VCONST, .constidx = idx};
+	return (ValueDesc){.k = VCONST, .constidx = idx, .suggestedreg = dst};
 }
 
 ValueDesc ParseIdent(CompilerState *cs, Token *t, i32 _dst)
@@ -445,6 +451,29 @@ ValueDesc ParseIdent(CompilerState *cs, Token *t, i32 _dst)
 	return (ValueDesc){.k = VUNBOUND, .var = var};
 }
 
+ValueDesc ParseBlock(CompilerState *cs)
+{
+	CSFlags flags = cs->flags;
+	cs->flags &= ~CS_IGNORE_NEWLINES;
+	Reg r;
+	if (cs->t.k == TCOLON) {
+		Advance(cs);
+		ValueDesc v = Expression(cs, 0, -1);
+		r = ReifyValue(cs, v, -1);
+	} else {
+		if (cs->t.k == TEND) Raise(cs, EPARSEERROR);
+		while (cs->t.k != TEND) {
+			ValueDesc v = Expression(cs, 0, -1);
+			r = ReifyValue(cs, v, -1);
+			if (cs->t.k == TNL) Advance(cs);
+			else Consume(cs, TSEMI);
+		}
+		Advance(cs);  // TEND
+	}
+	cs->flags = flags;
+	return (ValueDesc){.k = VREG, .r = r};
+}
+
 ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 {
 	Token namet = cs->t;
@@ -456,6 +485,8 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 	if (cs->arenanext + sizeof(FunctionState) > cs->arenabase + BE_COMPILER_ARENA_Z) {
 		Raise(cs, EBCTOOLONG);
 	}
+	CSFlags flags = cs->flags;
+	cs->flags |= CS_IGNORE_NEWLINES;
 	FunctionState *fs = (FunctionState *)cs->arenanext;
 	cs->arenanext += sizeof(FunctionState);
 	fs->parent = cs->fs;
@@ -481,13 +512,10 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 		} while (cs->t.k == TCOMMA && (Advance(cs),1));  // TODO cant have newlines between arguments… whatever for now
 	}
 	Consume(cs, TRPAREN);
-	AllocReg(cs);
-	ValueDesc ret = Expression(cs, 0, 0);
-	Reg r = ReifyValue(cs, ret, 0);
-	if (r != 0) {
-		EmitAD(cs, OP_MOVE, 0, r);
-	}
-	Consume(cs, TEND);
+	ValueDesc ret = ParseBlock(cs);
+	assert(ret.k == VREG);
+	EmitAD(cs, OP_RETURN, ret.r, 0);
+	cs->flags = flags;
 	ssz bcoffset = sizeof(BeFun) + fs->nextconst * sizeof(BeValue);
 	ssz bcsize = (ptrdiff)fs->pc - (ptrdiff)fs->bcbase;
 	BeFun *fun = rpmalloc_heap_alloc(cs->heap, bcoffset + bcsize);
@@ -589,20 +617,17 @@ ValueDesc Expression(CompilerState *cs, i32 rbp, i32 dst)
 	Advance(cs);
 	ValueDesc a = TOKEN_TABLE[t.k].nud(cs, &t, dst);
 	t = cs->t;
+expr_continue:
 	while (rbp < TOKEN_TABLE[t.k].lbp) {
 		Advance(cs);
 		a = TOKEN_TABLE[t.k].led(cs, &t, dst, a);
 		t = cs->t;
 	}
 	if (cs->flags & CS_IGNORE_NEWLINES) {
-		while (t.k == TNL) {
+		if (t.k == TNL) {
 			Advance(cs);
 			t = cs->t;
-			while (rbp < TOKEN_TABLE[t.k].lbp) {
-				Advance(cs);
-				a = TOKEN_TABLE[t.k].led(cs, &t, dst, a);
-				t = cs->t;
-			}
+			goto expr_continue;
 		}
 	}
 	return a;
@@ -645,9 +670,10 @@ ValueDesc ParseDyad(CompilerState *cs, Token *t, i32 dst, ValueDesc a)
 	Reg ra = ReifyValue(cs, a, dst);
 	ValueDesc w = Expression(cs, TOKEN_TABLE[t->k].lbp, -1);
 	Reg rw = ReifyValue(cs, w, -1);
-	EmitABC(cs, DYADIC_OPS[t->k], (Reg)dst, ra, rw);
-	FreeReg(cs, rw);
-	return (ValueDesc){.k = VREG, .r = (Reg)dst};
+	if (w.k == VREG || w.k == VCONST) FreeReg(cs, rw);
+	Reg rdst = dst == -1 ? AllocReg(cs) : (Reg)dst;
+	EmitABC(cs, DYADIC_OPS[t->k], rdst, ra, rw);
+	return (ValueDesc){.k = VREG, .r = rdst};
 }
 
 #undef TEST
