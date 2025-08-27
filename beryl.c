@@ -6,7 +6,7 @@
 
 #define STRINGIFY_ENUM(x,...) case x: return $S(sizeof(#x)-1,#x);
 
-typedef enum { EOK, EMEM, EBADTOKEN, EPARSEERROR, EBCTOOLONG, ETOOMANYLOCALS, ETOOMANYCONST, EUNDEFINED, EREDECL, ETYPERR } BeError;
+typedef enum { EOK, EMEM, EBADTOKEN, EPARSEERROR, EBCTOOLONG, EMAXREG, ETOOMANYLOCALS, ETOOMANYCONST, EUNDEFINED, EREDECL, ETYPERR } BeError;
 
 #define LIST_TOKEN_TYPES(X) \
 	X(TEOF) \
@@ -182,12 +182,13 @@ float BeToFloat(BeValue v)
 	return (float)__builtin_rotateright32(v,1);
 }
 
-enum { OP_FMT_A, OP_FMT_AK, OP_FMT_ABC, OP_FMT_AC };
+enum { OP_FMT_A, OP_FMT_AK, OP_FMT_ABC, OP_FMT_AC, OP_FMT_ABI };
 
 #define LIST_OPCODES(X) \
 	X(OP_RETURN, OP_FMT_A) \
 	X(OP_LOADCONST, OP_FMT_AK) \
 	X(OP_MOVE, OP_FMT_AC) \
+	X(OP_CALL, OP_FMT_ABI) \
 	X(OP_NEG, OP_FMT_AC) \
 	X(OP_ADD, OP_FMT_ABC) \
 	X(OP_SUB, OP_FMT_ABC) \
@@ -223,6 +224,7 @@ void Disassemble(struct IoBuf *iobuf, Instr inst)
 	case OP_FMT_AK: PutLine(iobuf, opname, pad, "r",(inst >> 8) & 0xff, "\t\tk",inst >> 16); break;
 	case OP_FMT_AC: PutLine(iobuf, opname, pad, "r",(inst >> 8) & 0xff, "\t\tr",inst >> 16); break;
 	case OP_FMT_ABC: PutLine(iobuf, opname, pad, "r",(inst >> 8) & 0xff, "\tr",(inst >> 16) & 0xff, "\tr",inst >> 24); break;
+	case OP_FMT_ABI: PutLine(iobuf, opname, pad, "r",(inst >> 8) & 0xff, "\tr",(inst >> 16) & 0xff, "\t#",inst >> 24); break;
 	}
 }
 
@@ -274,7 +276,7 @@ typedef struct FunctionState {
 	i32 nlocals;
 	i16 nextconst;
 	i16 scope;
-	Reg nextreg;
+	i16 nextreg;
 	Reg maxreg;
 	Instr bcbase[];
 } FunctionState;
@@ -330,8 +332,9 @@ void EmitABC(CompilerState *cs, Opcode op, Reg a, Reg b, Reg c)
 
 Reg AllocReg(CompilerState *cs)
 {
+	if (cs->fs->nextreg == 256) Raise(cs, EMAXREG);
 	if (cs->fs->nextreg > cs->fs->maxreg) ++cs->fs->maxreg;
-	return cs->fs->nextreg++;
+	return (Reg)cs->fs->nextreg++;
 }
 
 void FreeReg(CompilerState *cs, Reg r)
@@ -531,6 +534,35 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 	return (ValueDesc){.k = VCONST, .constidx = ki};
 }
 
+ValueDesc ParseCall(CompilerState *cs, Token *_t, i32 dst, ValueDesc fn)
+{
+	CSFlags flags = cs->flags;
+	cs->flags |= CS_IGNORE_NEWLINES;
+	Reg fnr = ReifyValue(cs, fn, -1);
+	Reg base = AllocReg(cs);
+	Reg required = base;
+	u8 nargs = 0;
+	while (cs->t.k != TRPAREN) {
+		++nargs;
+		ValueDesc v = Expression(cs, 0, required);
+		Reg actual = ReifyValue(cs, v, required);
+		if (actual != required) {
+			EmitAD(cs, OP_MOVE, required, actual);
+		}
+		if (cs->t.k != TRPAREN) {
+			Consume(cs, TCOMMA);
+			required = AllocReg(cs);
+		}
+	}
+	Advance(cs);  // TRPAREN
+	for (Reg r = (Reg)cs->fs->nextreg; --r > base;) {  // ok since ->nextreg is >=1 since we allocated above
+		FreeReg(cs, r);
+	}
+	cs->flags = flags;
+	EmitABC(cs, OP_CALL, fnr, base, nargs);
+	return (ValueDesc){.k = VREG, .r = base };
+}
+
 ValueDesc ParseNewLine(CompilerState *cs, Token *_t, i32 dst)
 {
 	ValueDesc v = Expression(cs, 0, dst);
@@ -602,7 +634,7 @@ struct {
 	[TINT] = {.lbp = 0, .nud = ParseInt, .led = RaiseLedError},
 	[TIDENT] = {.lbp = 0, .nud = ParseIdent, .led = RaiseLedError},
 	[TFUN] = {.lbp = 0, .nud = ParseFun, .led = RaiseLedError},
-	[TLPAREN] = {.lbp = MONADIC_BP + 10, .nud = ParseParens, .led = RaiseLedError},
+	[TLPAREN] = {.lbp = MONADIC_BP + 10, .nud = ParseParens, .led = ParseCall},
 	[TEQ] = {.lbp = 10, .nud = RaiseNudError, .led = ParseVarDecl},
 	[TASSIGN] = {.lbp = 10, .nud = RaiseNudError, .led = ParseAssignment},
 	[TPLUS] = {.lbp = 20, .nud = RaiseNudError, .led = ParseDyad},
