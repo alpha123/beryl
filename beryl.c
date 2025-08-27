@@ -742,7 +742,7 @@ struct {
 	VMFUNC BeValue (*Negate)(BeHeap *, BeValue);
 	VMFUNC BeValue (*Add)(BeHeap *, BeValue, BeValue);
 } TYPEFUNCS[] = {
-	[BE_TAG_INT] = {
+	[BE_TAG_INT >> 29] = {
 		.Negate = IntFuncs_Negate,
 		.Add = IntFuncs_Add,
 	}
@@ -827,7 +827,7 @@ INSTR(I_NEG_GENERIC)
 	if ((w >> BE_NUMBER_CHECK_SHIFT) * 2 != BE_NUMBER_CHECK_CONST) {
 		VM_Raise(ETYPERR, vm);
 	}
-	rbase[a] = TYPEFUNCS[w & BE_TAG_MASK].Negate(heap, w);
+	rbase[a] = TYPEFUNCS[(w & BE_TAG_MASK) >> 29].Negate(heap, w);
 	NEXT()
 }
 
