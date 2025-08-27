@@ -14,4 +14,4 @@ endif
 	      -fmacro-backtrace-limit=1 \
 	      -mwindows -mno-stack-arg-probe -Xlinker --stack=0x200000,0x200000 \
 	      -Wl,--gc-sections -fuse-ld=lld $(Wl_FLAGS) -Wl,-subsystem,console \
-	      -o $@.exe $@.c -lkernel32 -ladvapi32 $(LDFLAGS)
+	      -o $@.exe $@.c -lkernel32 $(LDFLAGS)

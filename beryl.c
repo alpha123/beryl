@@ -195,7 +195,7 @@ enum { OP_FMT_A, OP_FMT_AK, OP_FMT_ABC, OP_FMT_AC, OP_FMT_ABI };
 	X(OP_MUL, OP_FMT_ABC) \
 	X(OP_DIV, OP_FMT_ABC)
 
-typedef enum { LIST_OPCODES(ENUMERATE) } Opcode;
+typedef enum { LIST_OPCODES(ENUMERATE) OP_NUMOPCODE } Opcode;
 
 typedef u8 Reg;
 typedef u32 Instr;
@@ -707,6 +707,135 @@ ValueDesc ParseDyad(CompilerState *cs, Token *t, i32 dst, ValueDesc a)
 	EmitABC(cs, DYADIC_OPS[t->k], rdst, ra, rw);
 	return (ValueDesc){.k = VREG, .r = rdst};
 }
+
+// -------------- VM --------------
+
+typedef struct {
+	Exception exh;
+} BeVMState;
+
+#define VMFUNC __attribute__((preserve_most))
+
+VMFUNC
+_Noreturn void VM_Raise(BeError err, BeVMState *vm)
+{
+	Throw(&vm->exh, err);
+}
+
+VMFUNC
+BeValue IntFuncs_Negate(BeHeap *_heap, BeValue w)
+{
+	return w ^ 0x10000000;
+}
+
+VMFUNC
+BeValue IntFuncs_Add(BeHeap *heap, BeValue a, BeValue w)
+{
+	BeValue c = a + w;
+	if (c > 0x1fffffff) {
+		assert(0);  // TODO
+	}
+	return c;
+}
+
+struct {
+	VMFUNC BeValue (*Negate)(BeHeap *, BeValue);
+	VMFUNC BeValue (*Add)(BeHeap *, BeValue, BeValue);
+} TYPEFUNCS[] = {
+	[BE_TAG_INT] = {
+		.Negate = IntFuncs_Negate,
+		.Add = IntFuncs_Add,
+	}
+};
+
+// platform-dependent not for correctness but to minimize the amount of register shuffling we have to do when calling
+// from the VM to runtime functions.
+// 
+// at present (llvm 20.1.0) the preserve_nonecc argument passing order goes:
+//   r12 r13 r14 r15 rdi rsi rdx rcx r8 r9 r11 rax  (amd64)
+//   x20 x21 x22 x23 x24 x25 x26 x27 x28 x0 x1 x2   (aarch64)
+// 
+// for reference, sysv:
+//   rdi rsi rdx rcx r8 r9
+// and microsoft:
+//   rcx rdx r8 r9
+// and aarch64:
+//   x0 x1 x2 x3 x3 x4 x5 x6 x7
+//
+// preserve_most/preserve_all match the host argument order. thus we want interpreter state that gets passed to runtime
+// functions to start from the 5th argument, or shuffled around a bit for microsoft. also, runtime functions that may
+// trigger a garbage collection take and return 1 additional pointer which may be moved during the gc.
+// 
+// TODO consider pipelining the load of b/d (unfortunately this would require an additional & in the dispatch to mask
+// off c in abc instructions, and since we don't know the format of the next instruction we would have to pay this
+// penalty always, which is basically the same as doing a full abc decode always, so we might as well pipeline c also.
+// might still be worth testing.)
+#if defined(_WIN32)
+// you'd think we could just compile with -mabi=sysv, but apparently the -mabi= option isn't supported on the
+// x86_64-w64-windows-gnu target.
+// 
+// so then you'd think we could use #pragma clang attribute push(__attribute__((sysv_abi)), target=function) to force
+// every function to sysv anyway, but apparently that attribute is not supported in the #pragma clang attribute feature.
+// we can't manually add it to everything because it can't be used at the same time as __attribute__((preserve_most)) /
+// preserve_all. (this also rules out the pragma attempt even if it worked.)
+// 
+// so anyway, just switch the order around. the caveat here is that the ms abi can't return two registers from a
+// function, which screws up codegen considerably for runtime functions that may run the gc. this may be fixed by
+// returning (where possible) two 32-bit values packed together as a u64?
+#define INSTR(op) \
+	__attribute__((preserve_none)) \
+	void op(Instr *pc, BeValue *rbase, void *next_, u8 a, u16 d, BeValue *constpool, BeVMState *vm, BeHeap *heap)
+
+#define PROLOGUE_AD \
+	OpcodeHandler next = next_; \
+	Instr inst = *++pc; \
+	OpcodeHandler next_next = DISPATCH_TABLE[inst & 0xff];
+
+#define PROLOGUE_ABC \
+	PROLOGUE_AD \
+	u8 b = d & 0xff; \
+	u8 c = d >> 8;
+
+#define NEXT() \
+	u8 next_a = (inst >> 8) & 0xff; \
+	u16 next_d = inst >> 16; \
+	__attribute__((musttail)) return next(pc, rbase, next_next, next_a, next_d, constpool, vm, heap);
+#endif
+
+typedef INSTR((*OpcodeHandler));
+
+OpcodeHandler DISPATCH_TABLE[OP_NUMOPCODE];
+
+INSTR(I_LOADCONST)
+{
+	PROLOGUE_AD
+	rbase[a] = constpool[d];
+	NEXT()
+}
+
+INSTR(I_MOVE)
+{
+	PROLOGUE_AD
+	rbase[a] = rbase[d];
+	NEXT()
+}
+
+INSTR(I_NEG_GENERIC)
+{
+	PROLOGUE_AD
+	BeValue w = rbase[d];
+	if ((w >> BE_NUMBER_CHECK_SHIFT) * 2 != BE_NUMBER_CHECK_CONST) {
+		VM_Raise(ETYPERR, vm);
+	}
+	rbase[a] = TYPEFUNCS[w & BE_TAG_MASK].Negate(heap, w);
+	NEXT()
+}
+
+OpcodeHandler DISPATCH_TABLE[] = {
+	[OP_LOADCONST] = I_LOADCONST,
+	[OP_MOVE] = I_MOVE,
+	[OP_NEG] = I_NEG_GENERIC,
+};
 
 #undef TEST
 #include "win32/process.h"

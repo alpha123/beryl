@@ -175,66 +175,22 @@ struct BeHeapInternal *rpmalloc_get_heap_for_ptr(void *ptr);
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"
 #pragma clang diagnostic ignored "-Wunknown-pragmas"
 #define align aligned
+#pragma push_macro("__stdcall")
+#undef __stdcall
+#define __stdcall __attribute__((ms_abi))
 #include "win32/process.h"
 #include "win32/file.h"
 #include "win32/io.h"
 #include "win32/sysinfo.h"
 #include "win32/dbghelp.h"
 #include "win32/misc.h"
+#pragma pop_macro("__stdcall")
 #undef align
 #pragma clang diagnostic pop
 #endif
-#if PLATFORM_POSIX
-#include <sys/mman.h>
-#include <sched.h>
-#include <unistd.h>
-#include <pthread.h>
-static pthread_key_t pthread_key;
-#ifdef __FreeBSD__
-#include <sys/sysctl.h>
-#define MAP_HUGETLB MAP_ALIGNED_SUPER
-#ifndef PROT_MAX
-#define PROT_MAX(f) 0
-#endif
-#else
-#define PROT_MAX(f) 0
-#endif
-#ifdef __sun
-extern int
-madvise(caddr_t, size_t, int);
-#endif
-#ifndef MAP_UNINITIALIZED
-#define MAP_UNINITIALIZED 0
-#endif
-#endif
 
-#if defined(__linux__) || defined(__ANDROID__)
-#include <sys/prctl.h>
-#if !defined(PR_SET_VMA)
-#define PR_SET_VMA 0x53564d41
-#define PR_SET_VMA_ANON_NAME 0
-#endif
-#endif
-#if defined(__APPLE__)
-#include <TargetConditionals.h>
-#if !TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
-#include <mach/mach_vm.h>
-#include <mach/vm_statistics.h>
-#endif
-#include <pthread.h>
-#endif
-#if defined(__HAIKU__) || defined(__TINYC__)
-#include <pthread.h>
-#endif
-
-#include <limits.h>
-#if (INTPTR_MAX > INT32_MAX)
 #define ARCH_64BIT 1
 #define ARCH_32BIT 0
-#else
-#define ARCH_64BIT 0
-#define ARCH_32BIT 1
-#endif
 
 #define pointer_offset(ptr, ofs) (void*)((char*)(ptr) + (ptrdiff_t)(ofs))
 #define pointer_diff(first, second) (ptrdiff_t)((const char*)(first) - (const char*)(second))
