@@ -6,7 +6,13 @@
 
 #define STRINGIFY_ENUM(x,...) case x: return $S(sizeof(#x)-1,#x);
 
-typedef enum { EOK, EMEM, EBADTOKEN, EPARSEERROR, EBCTOOLONG, EMAXREG, ETOOMANYLOCALS, ETOOMANYCONST, EUNDEFINED, EREDECL, ETYPERR } BeError;
+typedef enum {
+	EOK,
+	EMEM,
+	EBADTOKEN, EPARSEERROR,
+	EBCTOOLONG, EMAXREG, ETOOMANYLOCALS, ETOOMANYCONST, EUNDEFINED, EREDECL,
+	ETYPERR, EARGMISMATCH
+} BeError;
 
 #define LIST_TOKEN_TYPES(X) \
 	X(TEOF) \
@@ -182,10 +188,11 @@ float BeToFloat(BeValue v)
 	return (float)__builtin_rotateright32(v,1);
 }
 
-enum { OP_FMT_A, OP_FMT_AK, OP_FMT_ABC, OP_FMT_AC, OP_FMT_ABI };
+enum { OP_FMT_000, OP_FMT_A, OP_FMT_AK, OP_FMT_ABC, OP_FMT_AC, OP_FMT_ABI };
 
 #define LIST_OPCODES(X) \
-	X(OP_RETURN, OP_FMT_A) \
+	X(OP_HALT, OP_FMT_000) \
+	X(OP_RET, OP_FMT_A) \
 	X(OP_LOADCONST, OP_FMT_AK) \
 	X(OP_MOVE, OP_FMT_AC) \
 	X(OP_CALL, OP_FMT_ABI) \
@@ -202,9 +209,11 @@ typedef u32 Instr;
 
 struct StringFmt OpcodeName(Opcode op)
 {
+	assert(op != OP_NUMOPCODE);
 	switch (op)
 	{
 	LIST_OPCODES(STRINGIFY_ENUM)
+	case OP_NUMOPCODE: __builtin_unreachable();
 	}
 }
 
@@ -220,6 +229,7 @@ void Disassemble(struct IoBuf *iobuf, Instr inst)
 	struct StringFmt pad = $S(ssizeof(ws) - (opname.n - 2), ws + (opname.n - 2));
 	switch (opcodeTypes[inst & 0xff])
 	{
+	case OP_FMT_000: PutLine(iobuf, opname); break;
 	case OP_FMT_A: PutLine(iobuf, opname, pad, "r",inst >> 8); break;
 	case OP_FMT_AK: PutLine(iobuf, opname, pad, "r",(inst >> 8) & 0xff, "\t\tk",inst >> 16); break;
 	case OP_FMT_AC: PutLine(iobuf, opname, pad, "r",(inst >> 8) & 0xff, "\t\tr",inst >> 16); break;
@@ -237,6 +247,7 @@ typedef struct {
 	ssz z;
 	Instr *bc;
 	u8 maxreg;
+	u8 nargs;
 	BeValue constpool[];
 } BeFun;
 
@@ -251,7 +262,7 @@ BeValue BeFromFun(const BeHeap *heap, const BeFun *fun)
 }
 
 __attribute__((always_inline))
-BeFun *BeToFun(BeHeap *heap, BeValue v)
+BeFun *BeToFun(const BeHeap *heap, BeValue v)
 {
 	assert((v & BE_TAG_MASK) == BE_TAG_FUN);
 	return (BeFun *)((uptr)heap + (v << 3));
@@ -501,29 +512,32 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 	fs->scope = 0;
 	cs->fs = fs;
 	Consume(cs, TLPAREN);
-	i32 nparams = 0;
+	i32 nargs = 0;
 	if (cs->t.k == TIDENT) {
 		do {
 			Token paramt = cs->t;
 			Consume(cs, TIDENT);
-			ValueDesc param = ParseIdent(cs, &paramt, nparams);
-			assert(param.var->r == nparams);
+			ValueDesc param = ParseIdent(cs, &paramt, nargs);
+			assert(param.var->r == nargs);
 			if (param.k != VUNBOUND) {
 				Raise(cs, EREDECL);
 			}
-			++nparams;
+			++nargs;
 		} while (cs->t.k == TCOMMA && (Advance(cs),1));  // TODO cant have newlines between arguments… whatever for now
 	}
 	Consume(cs, TRPAREN);
 	ValueDesc ret = ParseBlock(cs);
 	assert(ret.k == VREG);
-	EmitAD(cs, OP_RETURN, ret.r, 0);
+	EmitAD(cs, OP_RET, ret.r, 0);
+	EmitAD(cs, OP_HALT, 0, 0);  // extra instruction since the load of next_next can read over the end of the actual
+	                            // bytecode due to interpreter pipelining
 	cs->flags = flags;
 	ssz bcoffset = sizeof(BeFun) + fs->nextconst * sizeof(BeValue);
 	ssz bcsize = (ptrdiff)fs->pc - (ptrdiff)fs->bcbase;
 	BeFun *fun = rpmalloc_heap_alloc(cs->heap, bcoffset + bcsize);
 	fun->z = bcoffset + bcsize;
 	fun->maxreg = fs->maxreg;
+	fun->nargs = nargs;
 	fun->bc = (Instr *)((u8 *)fun + bcoffset);
 	Copy32(bcsize, fun->bc, fs->bcbase);
 	Copy32(fs->nextconst * sizeof(BeValue), fun->constpool, fs->constpool);
@@ -539,19 +553,24 @@ ValueDesc ParseCall(CompilerState *cs, Token *_t, i32 dst, ValueDesc fn)
 	CSFlags flags = cs->flags;
 	cs->flags |= CS_IGNORE_NEWLINES;
 	Reg fnr = ReifyValue(cs, fn, -1);
-	Reg base = AllocReg(cs);
-	Reg required = base;
+	// set up stack frame
+	Reg base = AllocReg(cs);  // return value, pc pointer lo
+	(void)AllocReg(cs);  // pc pointer hi
+	(void)AllocReg(cs);  // base register lo
+	(void)AllocReg(cs);  // base register hi
+	(void)AllocReg(cs);  // constant pool pointer lo
+	(void)AllocReg(cs);  // constant pool pointer hi
 	u8 nargs = 0;
 	while (cs->t.k != TRPAREN) {
 		++nargs;
-		ValueDesc v = Expression(cs, 0, required);
-		Reg actual = ReifyValue(cs, v, required);
-		if (actual != required) {
-			EmitAD(cs, OP_MOVE, required, actual);
+		Reg argr = AllocReg(cs);
+		ValueDesc v = Expression(cs, 0, argr);
+		Reg actual = ReifyValue(cs, v, argr);
+		if (actual != argr) {
+			EmitAD(cs, OP_MOVE, argr, actual);
 		}
 		if (cs->t.k != TRPAREN) {
 			Consume(cs, TCOMMA);
-			required = AllocReg(cs);
 		}
 	}
 	Advance(cs);  // TRPAREN
@@ -560,7 +579,7 @@ ValueDesc ParseCall(CompilerState *cs, Token *_t, i32 dst, ValueDesc fn)
 	}
 	cs->flags = flags;
 	EmitABC(cs, OP_CALL, fnr, base, nargs);
-	return (ValueDesc){.k = VREG, .r = base };
+	return (ValueDesc){.k = VREG, .r = base };  // return value goes in the register where we saved the program counter
 }
 
 ValueDesc ParseNewLine(CompilerState *cs, Token *_t, i32 dst)
@@ -666,7 +685,7 @@ expr_continue:
 }
 
 #define TYPECHECK(v,t) do{if(unlikely(((v)&BE_TAG_MASK)!=(t)))Raise(cs,ETYPERR);}while(0)
-#define CHECK_NUMBER(v) do{if(unlikely(((v)>>BE_NUMBER_CHECK_SHIFT)!=BE_NUMBER_CHECK_CONST>>1))Raise(cs,ETYPERR);}while(0)
+#define CHECK_NUMBER(v) do{if(unlikely(((v)>>BE_NUMBER_CHECK_SHIFT)*2!=BE_NUMBER_CHECK_CONST))Raise(cs,ETYPERR);}while(0)
 
 struct {
 	Opcode op;
@@ -725,35 +744,45 @@ _Noreturn void VM_Raise(BeError err, BeVMState *vm)
 VMFUNC
 BeValue IntFuncs_Negate(BeHeap *_heap, BeValue w)
 {
-	return w ^ 0x10000000;
+	return -w & ~BE_TAG_MASK;
 }
 
 VMFUNC
-BeValue IntFuncs_Add(BeHeap *heap, BeValue a, BeValue w)
+BeValue IntFuncs_Add(BeHeap *heap, BeValue a, BeValue w);
+
+BeValue IntFuncs_AddInt(BeHeap *heap, BeValue a, BeValue w)
 {
-	BeValue c = a + w;
-	if (c > 0x1fffffff) {
+	BeValue c;
+	if (__builtin_add_overflow(a, w, &c)) {
 		assert(0);  // TODO
 	}
-	return c;
+	return c & ~BE_TAG_MASK;
 }
 
 struct {
 	VMFUNC BeValue (*Negate)(BeHeap *, BeValue);
 	VMFUNC BeValue (*Add)(BeHeap *, BeValue, BeValue);
+	BeValue (*AddInt)(BeHeap *, BeValue, BeValue);
 } TYPEFUNCS[] = {
 	[BE_TAG_INT >> 29] = {
 		.Negate = IntFuncs_Negate,
 		.Add = IntFuncs_Add,
+		.AddInt = IntFuncs_AddInt,
 	}
 };
+
+VMFUNC
+BeValue IntFuncs_Add(BeHeap *heap, BeValue a, BeValue w)
+{
+	return TYPEFUNCS[(w & BE_TAG_MASK) >> 29].AddInt(heap, a, w);
+}
 
 // platform-dependent not for correctness but to minimize the amount of register shuffling we have to do when calling
 // from the VM to runtime functions.
 // 
 // at present (llvm 20.1.0) the preserve_nonecc argument passing order goes:
-//   r12 r13 r14 r15 rdi rsi rdx rcx r8 r9 r11 rax  (amd64)
-//   x20 x21 x22 x23 x24 x25 x26 x27 x28 x0 x1 x2   (aarch64)
+//   r12 r13 r14 r15 rdi rsi rdx rcx r8 r9 r11 rax  (x86)
+//   x20 x21 x22 x23 x24 x25 x26 x27 x28 x0 x1 x2   (armv8)
 // 
 // for reference, sysv:
 //   rdi rsi rdx rcx r8 r9
@@ -761,10 +790,33 @@ struct {
 //   rcx rdx r8 r9
 // and aarch64:
 //   x0 x1 x2 x3 x3 x4 x5 x6 x7
-//
+// 
 // preserve_most/preserve_all match the host argument order. thus we want interpreter state that gets passed to runtime
-// functions to start from the 5th argument, or shuffled around a bit for microsoft. also, runtime functions that may
-// trigger a garbage collection take and return 1 additional pointer which may be moved during the gc.
+// functions to start from the argument matching the host cc. also, runtime functions that may trigger a garbage
+// collection take and return 1 additional pointer which may be moved during the gc; this is currently not very useful
+// but is necessary to keep open the option of moving to an accumulator machine design. there are a few different
+// constraints at play here:
+// 
+//   - broadly speaking, we have two types of runtime helper functions: ones that take a ~BeHeap~ and ones that take a
+//     ~BeVMState~. we would like to avoid shuffling as much as possible, so the current design is for the former to
+//     take a ~BeHeap~ as their first argument and the latter to take a ~BeVMState~ as their /second/ argument.
+//   - runtime helpers don't need access to the pc, rbase, next handler address, constant pool, call stack, or a/d
+//     fields, so those should be in the arguments that don't overlap between opcode handlers and helper functions
+//   - r11 is not saved by preserve_mostcc/preserve_allcc so we would like to avoid using that for interpreter state
+//   - return values are in rax and rdx (or x0 and x1), so for passing and returning the accumulator for functions that
+//     may move it we would like the accumulator to be in one of those
+//   - on x86, integer multiply and divide put their outputs in rax and rdx, so we should use those for in-flight values
+//     (this works out nicely with the return value situation)
+// 
+// this may necessitate having some unused "filler" arguments in some functions to serve as placeholders to force others
+// into other registers. as a reminder we can't use the same ones that were passed into us because we would like those
+// registers to be usable as scratch registers in the handler without spilling anything, so uninitialized variables must
+// be freshly declared before calling any function that uses filler arguments. it would be nice to be able to use the
+// clang function ~__builtin_nondeterminate_value()~ which communicates our intention better, but that doesn't actually
+// work: [[https://github.com/llvm/llvm-project/issues/101121]]. it's unclear to me if this is actually a bug or not.
+// 
+// note that preserve_nonecc does not make any guarantees about ABI stability, so this will have to be reëvaluated with
+// each LLVM update
 // 
 // TODO consider pipelining the load of b/d (unfortunately this would require an additional & in the dispatch to mask
 // off c in abc instructions, and since we don't know the format of the next instruction we would have to pay this
@@ -774,22 +826,24 @@ struct {
 // you'd think we could just compile with -mabi=sysv, but apparently the -mabi= option isn't supported on the
 // x86_64-w64-windows-gnu target.
 // 
-// so then you'd think we could use #pragma clang attribute push(__attribute__((sysv_abi)), target=function) to force
-// every function to sysv anyway, but apparently that attribute is not supported in the #pragma clang attribute feature.
-// we can't manually add it to everything because it can't be used at the same time as __attribute__((preserve_most)) /
-// preserve_all. (this also rules out the pragma attempt even if it worked.)
+// so then you'd think we could use ~#pragma clang attribute push(__attribute__((sysv_abi)), apply_to=function)~ to
+// force every function to sysv anyway, but apparently that attribute is not supported in the #pragma clang attribute
+// feature. we can't manually add it to everything because it can't be used at the same time as
+// ~__attribute__((preserve_most/preserve_all))~. (this also rules out the pragma attempt even if it worked.)
 // 
 // so anyway, just switch the order around. the caveat here is that the ms abi can't return two registers from a
 // function, which screws up codegen considerably for runtime functions that may run the gc. this may be fixed by
 // returning (where possible) two 32-bit values packed together as a u64?
 #define INSTR(op) \
 	__attribute__((preserve_none)) \
-	void op(Instr *pc, BeValue *rbase, void *next_, u8 a, u16 d, BeValue *constpool, BeVMState *vm, BeHeap *heap)
+	void op(Instr *pc, BeValue *rbase, void *next, u8 a, u16 d, BeValue *constpool, BeVMState *vm, BeHeap *heap)
 
 #define PROLOGUE_AD \
-	OpcodeHandler next = next_; \
-	Instr inst = *++pc; \
-	OpcodeHandler next_next = DISPATCH_TABLE[inst & 0xff];
+	Instr thisi = *pc; \
+	u8 next_a = (thisi >> 8) & 0xff; \
+	u16 next_d = thisi >> 16; \
+	Instr nexti = *++pc; \
+	OpHandler next_next = DISPATCH_TABLE[nexti & 0xff];
 
 #define PROLOGUE_ABC \
 	PROLOGUE_AD \
@@ -797,14 +851,24 @@ struct {
 	u8 c = d >> 8;
 
 #define NEXT() \
-	u8 next_a = (inst >> 8) & 0xff; \
-	u16 next_d = inst >> 16; \
-	__attribute__((musttail)) return next(pc, rbase, next_next, next_a, next_d, constpool, vm, heap);
+	__attribute__((musttail)) return ((OpHandler)next)(pc, rbase, next_next, next_a, next_d, constpool, vm, heap);
 #endif
 
-typedef INSTR((*OpcodeHandler));
+typedef INSTR((*OpHandler));
 
-OpcodeHandler DISPATCH_TABLE[OP_NUMOPCODE];
+OpHandler DISPATCH_TABLE[OP_NUMOPCODE];
+
+#undef TYPECHECK
+#undef CHECK_NUMBER
+
+#define TYPECHECK(v,t) if(unlikely(((v)&BE_TAG_MASK)!=(t)))VM_Raise(ETYPERR,vm);
+#define CHECK_NUMBER(v) if(unlikely(((v)>>BE_NUMBER_CHECK_SHIFT)*2!=BE_NUMBER_CHECK_CONST))VM_Raise(ETYPERR,vm);
+#define CHECK_NUMBER2(v1,v2) if(unlikely(((v1)>>BE_NUMBER_CHECK_SHIFT)+((v2)>>BE_NUMBER_CHECK_SHIFT)!=BE_NUMBER_CHECK_CONST))VM_Raise(ETYPERR,vm);
+
+INSTR(I_HALT)
+{
+	return;
+}
 
 INSTR(I_LOADCONST)
 {
@@ -820,21 +884,68 @@ INSTR(I_MOVE)
 	NEXT()
 }
 
+INSTR(I_CALL)
+{
+	PROLOGUE_ABC
+	(void)next_a; (void)next_d; (void)next_next;
+	BeValue fv = rbase[a];
+	TYPECHECK(fv, BE_TAG_FUN)
+	BeFun *f = BeToFun(heap, fv);
+	if (unlikely(c != f->nargs)) VM_Raise(EARGMISMATCH, vm);
+	((void **)(rbase + b))[0] = pc;
+	((void **)(rbase + b))[1] = rbase;
+	((void **)(rbase + b))[2] = constpool;
+	Instr start = f->bc[0];
+	__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
+		f->bc, rbase + b + 6,
+		DISPATCH_TABLE[f->bc[1] & 0xff], (start >> 8) & 0xff, start >> 16,
+		f->constpool, vm, heap
+	);
+}
+
+INSTR(I_RET)
+{
+	PROLOGUE_AD
+	(void)next_a; (void)next_d; (void)next_next;
+	Instr *up_pc = ((void **)rbase)[-3];
+	BeValue *up_rbase = ((void **)rbase)[-2];
+	BeValue *up_constpool = ((void **)rbase)[-1];
+	rbase[-6] = rbase[a];
+	Instr start = up_pc[0];
+	__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
+		up_pc, up_rbase,
+		DISPATCH_TABLE[up_pc[1] & 0xff], (start >> 8) & 0xff, start >> 16,
+		up_constpool, vm, heap
+	);
+}
+
 INSTR(I_NEG_GENERIC)
 {
 	PROLOGUE_AD
-	BeValue w = rbase[d];
-	if ((w >> BE_NUMBER_CHECK_SHIFT) * 2 != BE_NUMBER_CHECK_CONST) {
-		VM_Raise(ETYPERR, vm);
-	}
-	rbase[a] = TYPEFUNCS[(w & BE_TAG_MASK) >> 29].Negate(heap, w);
+	BeValue vw = rbase[d];
+	CHECK_NUMBER(vw)
+	rbase[a] = TYPEFUNCS[(vw & BE_TAG_MASK) >> 29].Negate(heap, vw);
 	NEXT()
 }
 
-OpcodeHandler DISPATCH_TABLE[] = {
+INSTR(I_ADD_GENERIC)
+{
+	PROLOGUE_ABC
+	BeValue va = rbase[b];
+	BeValue vw = rbase[c];
+	CHECK_NUMBER2(va,vw)
+	rbase[a] = TYPEFUNCS[(va & BE_TAG_MASK) >> 29].Add(heap, va, vw);
+	NEXT()
+}
+
+OpHandler DISPATCH_TABLE[] = {
+	[OP_HALT] = I_HALT,
 	[OP_LOADCONST] = I_LOADCONST,
 	[OP_MOVE] = I_MOVE,
+	[OP_CALL] = I_CALL,
+	[OP_RET] = I_RET,
 	[OP_NEG] = I_NEG_GENERIC,
+	[OP_ADD] = I_ADD_GENERIC,
 };
 
 #undef TEST
@@ -887,12 +998,14 @@ void mainCRTStartup(void)
 	}
 	
 	cs.s = inb; cs.n = read; cs.err = 0;
-	fs->pc = fs->bcbase; fs->nextreg = 0; fs->nlocals = 0; fs->nextconst = 0; fs->scope = 0;
+	fs->pc = fs->bcbase;/*(Instr *)(fsbuf + sizeof(*fs));*/ fs->nextreg = 0; fs->nlocals = 0; fs->nextconst = 0; fs->scope = 0;
 	PutLine(&stdout, "read ", (u32)read, " bytes: ", $S(cs.n,cs.s));
 
 	Advance(&cs);
-	ValueDesc v = Expression(&cs, 0, 42);
-	ReifyValue(&cs, v, 42);
+	ValueDesc v = Expression(&cs, 0, -1);
+	ReifyValue(&cs, v, -1);
+	EmitAD(&cs, OP_HALT, 0, 0);
+	EmitAD(&cs, OP_HALT, 0, 0);  // need two since the load of next_next can go over the actual end of the bytecode
 
 	BeFun *funcs[256];
 	ix funci = 0;
@@ -918,13 +1031,32 @@ void mainCRTStartup(void)
 		for (ix i = 0;; ++i) {
 			Instr inst = f->bc[i];
 			Disassemble((struct IoBuf *)&stdout, inst);
-			if ((inst & 0xff) == OP_RETURN) {
+			if ((inst & 0xff) == 0) {
 				break;
 			}
 		}
 	};
 
 	DO(funci, PrintFun(funcs[i]));
+
+	BeVMState vm = {0};
+	if ((err = Catch(&vm.exh))) {
+		PutLine(&stdout, "vm error: ", err);
+		ExitProcess(1);
+		return;
+	}
+	BeValue regfile[1024];
+	Instr start = fs->bcbase[0];
+	Instr next = fs->bcbase[1];
+	DISPATCH_TABLE[start & 0xff](
+		// pc, rbase, next, a, d, constpool, vm, heap
+		fs->bcbase + 1, regfile,
+		DISPATCH_TABLE[next & 0xff], (start >> 8) & 0xff, start >> 16,
+		fs->constpool, &vm, cs.heap
+	);
+	for (i32 i = 0; i < fs->maxreg; ++i) {
+		PutLine(&stdout, "r", i, " contents: ", regfile[i]);
+	}
 
 	BeDestroyHeap(cs.heap);
 	ExitProcess(0);

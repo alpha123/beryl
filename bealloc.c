@@ -1435,7 +1435,7 @@ int rpmalloc_initialize(void)
 	os_page_size = os_map_granularity;
 #endif
 	if (global_config.enable_huge_pages) {
-#if PLATFORM_WINDOWS
+#if PLATFORM_WINDOWS && 0
 		HANDLE token = 0;
 		size_t large_page_minimum = 2 * 1024 * 1024;
 		if (large_page_minimum) {
