@@ -6,12 +6,18 @@ ifeq ($(RELEASE), true)
 	Wl_FLAGS :=
 endif
 
+C_FLAGS := -Wall -Wextra -Wconversion -Wno-sign-conversion -Wno-multichar \
+  $(O_FLAGS) -march=native -nostdlib -fno-builtin \
+  -fno-strict-aliasing -fstrict-flex-arrays=3 -fblocks \
+  -fno-asynchronous-unwind-tables -fno-omit-frame-pointer \
+  -fmacro-backtrace-limit=1 \
+  $(CFLAGS)
+
+%.o: %.c
+	clang $(C_FLAGS) -g3 -gdwarf-5 -o $@ -c $<
+
 %:
-	clang -Wall -Wextra -Wconversion -Wno-sign-conversion -Wno-multichar \
-	      $(O_FLAGS) -march=native -nostdlib -fno-builtin \
-	      -fno-strict-aliasing -fstrict-flex-arrays=3 -fblocks \
-	      -fno-asynchronous-unwind-tables -fno-omit-frame-pointer \
-	      -fmacro-backtrace-limit=1 \
+	clang $(C_FLAGS) \
 	      -mwindows -mno-stack-arg-probe -Xlinker --stack=0x200000,0x200000 \
 	      -Wl,--gc-sections -fuse-ld=lld $(Wl_FLAGS) -Wl,-subsystem,console \
 	      -o $@.exe $@.c -lkernel32 $(LDFLAGS)
