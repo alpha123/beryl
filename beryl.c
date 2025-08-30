@@ -512,7 +512,7 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 	fs->scope = 0;
 	cs->fs = fs;
 	Consume(cs, TLPAREN);
-	i32 nargs = 0;
+	u8 nargs = 0;
 	if (cs->t.k == TIDENT) {
 		do {
 			Token paramt = cs->t;
@@ -752,8 +752,10 @@ BeValue IntFuncs_Add(BeHeap *heap, BeValue a, BeValue w);
 
 BeValue IntFuncs_AddInt(BeHeap *heap, BeValue a, BeValue w)
 {
-	BeValue c;
-	if (__builtin_add_overflow(a, w, &c)) {
+	// This is one instruction shorter than ((a << 3) + (w << 3)) >> 3 and branching on overflow (i.e. using
+	// ~__builtin_add_overflow()~), but probably the same cycle count (consider checking with llvm-mca)
+	BeValue c = a + w;
+	if (c > BE_INT_MAX) {
 		assert(0);  // TODO
 	}
 	return c & ~BE_TAG_MASK;
@@ -789,7 +791,7 @@ BeValue IntFuncs_Add(BeHeap *heap, BeValue a, BeValue w)
 // and microsoft:
 //   rcx rdx r8 r9
 // and aarch64:
-//   x0 x1 x2 x3 x3 x4 x5 x6 x7
+//   x0 x1 x2 x3 x4 x5 x6 x7
 // 
 // preserve_most/preserve_all match the host argument order. thus we want interpreter state that gets passed to runtime
 // functions to start from the argument matching the host cc. also, runtime functions that may trigger a garbage
