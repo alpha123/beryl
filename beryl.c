@@ -214,6 +214,12 @@ enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_A_IS_DST, OP_FMT_AK, OP_FMT_ABC,
 
 typedef enum { LIST_OPCODES(ENUMERATE) OP_NUMOPCODE } Opcode;
 
+#define DEF_OPTYPE_TABLE(op, type) [op] = type,
+const u8 OPCODE_FORMATS[] = {
+	LIST_OPCODES(DEF_OPTYPE_TABLE)
+};
+#undef DEF_OPTYPE_TABLE
+
 typedef u8 Reg;
 typedef u32 Instr;
 
@@ -229,15 +235,10 @@ struct StringFmt OpcodeName(Opcode op)
 
 void Disassemble(struct IoBuf *iobuf, Instr inst)
 {
-#define DEF_OPTYPE_TABLE(op, type) [op] = type,
-	static const u8 opcodeTypes[] = {
-		LIST_OPCODES(DEF_OPTYPE_TABLE)
-	};
-#undef DEF_OPTYPE_TABLE
 	const char ws[] = "          \t";
 	struct StringFmt opname = OpcodeName(inst & 0xff);
 	struct StringFmt pad = $S(ssizeof(ws) - (opname.n - 2), ws + (opname.n - 2));
-	switch (opcodeTypes[inst & 0xff])
+	switch (OPCODE_FORMATS[inst & 0xff])
 	{
 	case OP_FMT_000: PutLine(iobuf, opname); break;
 	case OP_FMT_A: PutLine(iobuf, opname, pad, "r",inst >> 8); break;
@@ -449,7 +450,7 @@ _Noreturn ValueDesc RaiseLedError(CompilerState *cs, Token *_t, i32 _dst, ValueD
 	Raise(cs, EPARSEERROR);
 }
 
-ValueDesc Expression(CompilerState *cs, i32 rbp, i32 dst);
+ValueDesc Expression(CompilerState *cs, i32 rbp);
 
 ValueDesc ParseInt(CompilerState *cs, Token *t, i32 dst)
 {
@@ -591,7 +592,7 @@ ValueDesc ParseCall(CompilerState *cs, Token *_t, i32 dst, ValueDesc fn)
 
 ValueDesc ParseNewLine(CompilerState *cs, Token *_t, i32 dst)
 {
-	ValueDesc v = Expression(cs, 0, dst);
+	ValueDesc v = Expression(cs, 0);
 	return v;
 }
 
@@ -599,66 +600,67 @@ ValueDesc ParseParens(CompilerState *cs, Token *_t, i32 dst)
 {
 	CSFlags flags = cs->flags;
 	cs->flags |= CS_IGNORE_NEWLINES;
-	ValueDesc v = Expression(cs, 0, dst);
+	ValueDesc v = Expression(cs, 0);
 	cs->flags = flags;
 	Consume(cs, TRPAREN);
 	return v;
 }
 
-ValueDesc ParseVarDecl(CompilerState *cs, Token *_t, i32 dst, ValueDesc target)
+ValueDesc ParseVarDecl(CompilerState *cs, Token *_t, i32 dst, ValueDesc lhs)
 {
-	if (target.k == VBOUND) {
+	if (lhs.k == VBOUND) {
 		Raise(cs, EREDECL);
-	} else if (target.k != VUNBOUND) {
+	} else if (lhs.k != VUNBOUND) {
 		Raise(cs, EPARSEERROR);
 	}
 	++cs->fs->nlocals;
-	ValueDesc v = Expression(cs, 9, target.var->r);
-	Reg r = ConsumeValue(cs, v);
-	if (r != target.var->r) {
-		if (v.k > VRELOCATABLE && (cs->fs->pc[-1] & 0xff) > OP_FMT_A_IS_DST) {
-			cs->fs->pc[-1] = (cs->fs->pc[-1] & ~0x0000ff00) | ((u32)target.var->r << 8);
+	ValueDesc rhs = Expression(cs, 9);
+	Reg rhs_r = ConsumeValue(cs, rhs);
+	if (rhs_r != lhs.var->r) {
+		if (rhs.k > VRELOCATABLE && OPCODE_FORMATS[cs->fs->pc[-1] & 0xff] > OP_FMT_A_IS_DST) {
+			cs->fs->pc[-1] = (cs->fs->pc[-1] & ~0x0000ff00) | ((u32)lhs.var->r << 8);
 		} else {
-			EmitAD(cs, OP_MOVE, target.var->r, r);
+			EmitAD(cs, OP_MOVE, lhs.var->r, rhs_r);
 		}
 	}
-	return VBOUND(target.var);
+	return VBOUND(lhs.var);
 }
 
-ValueDesc ParseAssignment(CompilerState *cs, Token *_t, i32 dst, ValueDesc target)
+ValueDesc ParseAssignment(CompilerState *cs, Token *_t, i32 dst, ValueDesc lhs)
 {
-	if (target.k == VUNBOUND) {
+	if (lhs.k == VUNBOUND) {
 		// remove from the variable table temporarily
 		// we'll redo variable lookup later in case this variable was bound in the rhs, in which case this will be reset
 		// (and if it's not we'll issue an error anyway)
-		target.var->ident.n = 0;
-	} else if (target.k != VBOUND) {
+		lhs.var->ident.n = 0;
+		FreeReg(cs, lhs.var->r);
+	} else if (lhs.k != VBOUND) {
 		Raise(cs, EPARSEERROR);
 	}
-	ValueDesc v = Expression(cs, 9, target.var->r);
-	Reg r = ConsumeValue(cs, v);
+	ValueDesc rhs = Expression(cs, 9);
+	Reg rhs_r = ConsumeValue(cs, rhs);
 	// need to redo variable lookup in case this variable was bound in the rhs
 	// (e.g. x := (x = 2) + 1)
-	if (target.k == VUNBOUND) {
+	if (lhs.k == VUNBOUND) {
 		LocalVar *var;
 		for (i16 scope = cs->fs->scope; scope >= 0; --scope) {
-			if (LookupLocal(cs, &target.var->ident, scope, &var)) {
-				target = VBOUND(var);
+			if (LookupLocal(cs, &lhs.var->ident, scope, &var)) {
+				lhs = VBOUND(var);
 				break;
 			}
 		}
-		if (target.k != VBOUND) {
+		if (lhs.k != VBOUND) {
 			Raise(cs, EUNDEFINED);
 		}
 	}
-	if (r != target.var->r) {
-		if (v.k > VRELOCATABLE && (cs->fs->pc[-1] & 0xff) > OP_FMT_A_IS_DST) {
-			cs->fs->pc[-1] = (cs->fs->pc[-1] & ~0x0000ff00) | ((u32)target.var->r << 8);
+	if (rhs_r != lhs.var->r) {
+		if (rhs.k > VRELOCATABLE && OPCODE_FORMATS[cs->fs->pc[-1] & 0xff] > OP_FMT_A_IS_DST) {
+			cs->fs->pc[-1] = (cs->fs->pc[-1] & ~0x0000ff00) | ((u32)lhs.var->r << 8);
 		} else {
-			EmitAD(cs, OP_MOVE, target.var->r, r);
+			EmitAD(cs, OP_MOVE, lhs.var->r, rhs_r);
 		}
 	}
-	return VBOUND(target.var);
+	return VBOUND(lhs.var);
 }
 
 ValueDesc ParseMonad(CompilerState *cs, Token *t, i32 dst);
@@ -690,16 +692,16 @@ struct {
 	[TPERCENT] = {.lbp = 40, .nud = RaiseNudError, .led = ParseDyad}
 };
 
-ValueDesc Expression(CompilerState *cs, i32 rbp, i32 dst)
+ValueDesc Expression(CompilerState *cs, i32 rbp)
 {
 	Token t = cs->t;
 	Advance(cs);
-	ValueDesc a = TOKEN_TABLE[t.k].nud(cs, &t, dst);
+	ValueDesc a = TOKEN_TABLE[t.k].nud(cs, &t, -1);
 	t = cs->t;
 expr_continue:
 	while (rbp < TOKEN_TABLE[t.k].lbp) {
 		Advance(cs);
-		a = TOKEN_TABLE[t.k].led(cs, &t, dst, a);
+		a = TOKEN_TABLE[t.k].led(cs, &t, -1, a);
 		t = cs->t;
 	}
 	if (cs->flags & CS_IGNORE_NEWLINES) {
@@ -728,7 +730,7 @@ struct {
 
 ValueDesc ParseMonad(CompilerState *cs, Token *t, i32 dst)
 {
-	ValueDesc w = Expression(cs, MONADIC_BP, dst);
+	ValueDesc w = Expression(cs, MONADIC_BP);
 	//if (w.k == VCONST) {
 	//	BeValue folded = MONADIC_OPS[t->k].eval(cs, cs->fs->constpool[w.constidx]);
 	//	cs->fs->constpool[w.constidx] = folded;
@@ -775,7 +777,7 @@ struct {
 
 ValueDesc ParseDyad(CompilerState *cs, Token *t, i32 dst, ValueDesc a)
 {
-	ValueDesc w = Expression(cs, TOKEN_TABLE[t->k].lbp, -1);
+	ValueDesc w = Expression(cs, TOKEN_TABLE[t->k].lbp);
 	if (a.k == VCONST && w.k == VCONST) {
 		BeValue folded = DYADIC_OPS[t->k].eval(cs, cs->fs->constpool[a.constidx], cs->fs->constpool[w.constidx]);
 		cs->fs->constpool[a.constidx] = folded;
@@ -1062,7 +1064,7 @@ void mainCRTStartup(void)
 	PutLine(&stdout, "read ", (u32)read, " bytes: ", $S(cs.n,cs.s));
 
 	Advance(&cs);
-	ValueDesc v = Expression(&cs, 0, -1);
+	ValueDesc v = Expression(&cs, 0);
 	Reg rfinal = ConsumeValue(&cs, v);
 	EmitAD(&cs, OP_HALT, 0, 0);
 	EmitAD(&cs, OP_HALT, 0, 0);  // need two since the load of next_next can go over the actual end of the bytecode
