@@ -440,25 +440,25 @@ void Consume(CompilerState *cs, TokenType expect)
 	Advance(cs);
 }
 
-_Noreturn ValueDesc RaiseNudError(CompilerState *cs, Token *_t, i32 _dst)
+_Noreturn ValueDesc RaiseNudError(CompilerState *cs, Token *_t)
 {
 	Raise(cs, EPARSEERROR);
 }
 
-_Noreturn ValueDesc RaiseLedError(CompilerState *cs, Token *_t, i32 _dst, ValueDesc _v)
+_Noreturn ValueDesc RaiseLedError(CompilerState *cs, Token *_t, ValueDesc _v)
 {
 	Raise(cs, EPARSEERROR);
 }
 
 ValueDesc Expression(CompilerState *cs, i32 rbp);
 
-ValueDesc ParseInt(CompilerState *cs, Token *t, i32 dst)
+ValueDesc ParseInt(CompilerState *cs, Token *t)
 {
 	i16 idx = PushConstant(cs, BeFromInt(t->intval));
 	return VCONST(idx);
 }
 
-ValueDesc ParseIdent(CompilerState *cs, Token *t, i32 _dst)
+ValueDesc ParseIdent(CompilerState *cs, Token *t)
 {
 	LocalVar *var;
 	for (i16 scope = cs->fs->scope; scope >= 0; --scope) {
@@ -590,13 +590,13 @@ ValueDesc ParseCall(CompilerState *cs, Token *_t, i32 dst, ValueDesc fn)
 	return (ValueDesc){.k = VREG, .r = base };  // return value goes in the register where we saved the program counter
 }*/
 
-ValueDesc ParseNewLine(CompilerState *cs, Token *_t, i32 dst)
+ValueDesc ParseNewLine(CompilerState *cs, Token *_t)
 {
 	ValueDesc v = Expression(cs, 0);
 	return v;
 }
 
-ValueDesc ParseParens(CompilerState *cs, Token *_t, i32 dst)
+ValueDesc ParseParens(CompilerState *cs, Token *_t)
 {
 	CSFlags flags = cs->flags;
 	cs->flags |= CS_IGNORE_NEWLINES;
@@ -606,7 +606,7 @@ ValueDesc ParseParens(CompilerState *cs, Token *_t, i32 dst)
 	return v;
 }
 
-ValueDesc ParseVarDecl(CompilerState *cs, Token *_t, i32 dst, ValueDesc lhs)
+ValueDesc ParseVarDecl(CompilerState *cs, Token *_t, ValueDesc lhs)
 {
 	if (lhs.k == VBOUND) {
 		Raise(cs, EREDECL);
@@ -626,7 +626,7 @@ ValueDesc ParseVarDecl(CompilerState *cs, Token *_t, i32 dst, ValueDesc lhs)
 	return VBOUND(lhs.var);
 }
 
-ValueDesc ParseAssignment(CompilerState *cs, Token *_t, i32 dst, ValueDesc lhs)
+ValueDesc ParseAssignment(CompilerState *cs, Token *_t, ValueDesc lhs)
 {
 	if (lhs.k == VUNBOUND) {
 		// remove from the variable table temporarily
@@ -663,15 +663,15 @@ ValueDesc ParseAssignment(CompilerState *cs, Token *_t, i32 dst, ValueDesc lhs)
 	return VBOUND(lhs.var);
 }
 
-ValueDesc ParseMonad(CompilerState *cs, Token *t, i32 dst);
-ValueDesc ParseDyad(CompilerState *cs, Token *t, i32 dst, ValueDesc a);
+ValueDesc ParseMonad(CompilerState *cs, Token *t);
+ValueDesc ParseDyad(CompilerState *cs, Token *t, ValueDesc a);
 
 enum { MONADIC_BP = 100 };
 
 struct {
 	i32 lbp;
-	ValueDesc (*nud)(CompilerState *, Token *, i32);
-	ValueDesc (*led)(CompilerState *, Token *, i32, ValueDesc);
+	ValueDesc (*nud)(CompilerState *, Token *);
+	ValueDesc (*led)(CompilerState *, Token *, ValueDesc);
 } TOKEN_TABLE[] = {
 	[TEOF] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
 	[TINVALID] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
@@ -696,12 +696,12 @@ ValueDesc Expression(CompilerState *cs, i32 rbp)
 {
 	Token t = cs->t;
 	Advance(cs);
-	ValueDesc a = TOKEN_TABLE[t.k].nud(cs, &t, -1);
+	ValueDesc a = TOKEN_TABLE[t.k].nud(cs, &t);
 	t = cs->t;
 expr_continue:
 	while (rbp < TOKEN_TABLE[t.k].lbp) {
 		Advance(cs);
-		a = TOKEN_TABLE[t.k].led(cs, &t, -1, a);
+		a = TOKEN_TABLE[t.k].led(cs, &t, a);
 		t = cs->t;
 	}
 	if (cs->flags & CS_IGNORE_NEWLINES) {
@@ -728,7 +728,7 @@ struct {
 	}
 };
 
-ValueDesc ParseMonad(CompilerState *cs, Token *t, i32 dst)
+ValueDesc ParseMonad(CompilerState *cs, Token *t)
 {
 	ValueDesc w = Expression(cs, MONADIC_BP);
 	//if (w.k == VCONST) {
@@ -775,7 +775,7 @@ struct {
 	},
 };
 
-ValueDesc ParseDyad(CompilerState *cs, Token *t, i32 dst, ValueDesc a)
+ValueDesc ParseDyad(CompilerState *cs, Token *t, ValueDesc a)
 {
 	ValueDesc w = Expression(cs, TOKEN_TABLE[t->k].lbp);
 	if (a.k == VCONST && w.k == VCONST) {
