@@ -188,7 +188,17 @@ float BeToFloat(BeValue v)
 	return (float)__builtin_rotateright32(v,1);
 }
 
-enum { OP_FMT_000, OP_FMT_A, OP_FMT_AK, OP_FMT_ABC, OP_FMT_AC, OP_FMT_ABI };
+#define VMFUNC __attribute__((preserve_most))
+struct TypeFuncs {
+	VMFUNC BeValue (*Negate)(BeHeap *, BeValue);
+	VMFUNC BeValue (*Add)(BeHeap *, BeValue, BeValue);
+	BeValue (*AddInt)(BeHeap *, BeValue, BeValue);
+};
+struct TypeFuncs TYPEFUNCS[];
+
+// OP_FMT_A_IS_DST is not a format, but for formats numerically higher than that the ~A~ field represents a destination
+// register
+enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_A_IS_DST, OP_FMT_AK, OP_FMT_ABC, OP_FMT_AC };
 
 #define LIST_OPCODES(X) \
 	X(OP_HALT, OP_FMT_000) \
@@ -269,13 +279,10 @@ BeFun *BeToFun(const BeHeap *heap, BeValue v)
 }
 
 typedef struct {
-	ssz n;
-	const u8 *name;
+	Identifier ident;
 	i16 scope;
 	Reg r;
 } LocalVar;
-
-_Static_assert(sizeof(LocalVar) == 24);
 
 enum { BE_MAX_CONST = 256, BE_MAX_LOCAL = 256, BE_COMPILER_ARENA_Z = 2*1024*1024 };
 
@@ -362,13 +369,13 @@ i32 LookupLocal(CompilerState *cs, Identifier *ident, i16 scope, LocalVar **out)
 	while (1) {
 		i = (i + step) & BE_MAX_LOCAL-1;
 		LocalVar *var = &cs->fs->locals[i];
-		if (var->n == 0) {
+		if (var->ident.n == 0) {
 			if (cs->fs->nlocals == BE_MAX_LOCAL) {  // FIXME this seems wrong
 				Raise(cs, ETOOMANYLOCALS);
 			}
 			*out = var;
 			return 0;
-		} else if (var->n == ident->n && var->scope == scope && Eq8(var->n, var->name, ident->name)) {
+		} else if (var->ident.n == ident->n && var->scope == scope && Eq8(var->ident.n, var->ident.name, ident->name)) {
 			*out = var;
 			return 1;
 		}
@@ -376,7 +383,9 @@ i32 LookupLocal(CompilerState *cs, Identifier *ident, i16 scope, LocalVar **out)
 	__builtin_unreachable();
 }
 
-typedef enum { VREG, VCONST, VUNBOUND, VBOUND } ValueKind;
+// value kinds higher than VRELOCATABLE can have their destination moved, for example to save a MOVE instruction when
+// assigning to a variable we can edit their destination field in-place if the opcode allows (see OP_FMT_A_IS_DST)
+typedef enum { VUNBOUND, VBOUND, VRELOCATABLE, VTEMP, VCONST } ValueKind;
 
 typedef struct {
 	ValueKind k;
@@ -390,31 +399,30 @@ typedef struct {
 	};
 } ValueDesc;
 
-Reg ReifyValue(CompilerState *cs, ValueDesc v, i32 reghint)
+#define VTEMP(r_) ((ValueDesc){.k = VTEMP, .r = (r_)})
+#define VCONST(ki) ((ValueDesc){.k = VCONST, .constidx = (ki)})
+#define VBOUND(var_) ((ValueDesc){.k = VBOUND, .var = (var_)})
+
+Reg ConsumeValue(CompilerState *cs, ValueDesc v)
 {
-	Reg r;
 	switch (v.k)
 	{
+	case VTEMP:
+		FreeReg(cs, v.r);
+		return v.r;
+	case VCONST:
+		if (cs->fs->nextreg == 256) Raise(cs, EMAXREG);
+		EmitAD(cs, OP_LOADCONST, (Reg)cs->fs->nextreg, v.constidx);
+		return (Reg)cs->fs->nextreg;
+	case VBOUND:
+		return v.var->r;
 	case VUNBOUND:
 		Raise(cs, EUNDEFINED);
-		break;
-	case VREG:
-		r = v.r;
-		break;
-	case VCONST:
-		r = reghint != -1 ? (Reg)reghint : v.suggestedreg != -1 ? (Reg)v.suggestedreg : AllocReg(cs);
-		EmitAD(cs, OP_LOADCONST, r, v.constidx);
-		break;
-	case VBOUND:
-		if (reghint != -1 && v.var->r != reghint) {
-			r = (Reg)reghint;
-			EmitAD(cs, OP_MOVE, r, v.var->r);
-		} else {
-			r = v.var->r;
-		}
-		break;
+	case VRELOCATABLE:
+		// this is not a value type, only a flag; this will never be hit and exists only to appease clang
+		assert(0);
+		__builtin_unreachable();
 	}
-	return r;
 }
 
 void Advance(CompilerState *cs)
@@ -446,7 +454,7 @@ ValueDesc Expression(CompilerState *cs, i32 rbp, i32 dst);
 ValueDesc ParseInt(CompilerState *cs, Token *t, i32 dst)
 {
 	i16 idx = PushConstant(cs, BeFromInt(t->intval));
-	return (ValueDesc){.k = VCONST, .constidx = idx, .suggestedreg = dst};
+	return VCONST(idx);
 }
 
 ValueDesc ParseIdent(CompilerState *cs, Token *t, i32 _dst)
@@ -454,18 +462,17 @@ ValueDesc ParseIdent(CompilerState *cs, Token *t, i32 _dst)
 	LocalVar *var;
 	for (i16 scope = cs->fs->scope; scope >= 0; --scope) {
 		if (LookupLocal(cs, &t->ident, scope, &var)) {
-			return (ValueDesc){.k = VBOUND, .var = var};
+			return VBOUND(var);
 		}
 	}
 	Reg r = AllocReg(cs);
-	var->n = t->ident.n;
-	var->name = t->ident.name;
+	var->ident = t->ident;
 	var->scope = cs->fs->scope;
 	var->r = r;
 	return (ValueDesc){.k = VUNBOUND, .var = var};
 }
 
-ValueDesc ParseBlock(CompilerState *cs)
+/*ValueDesc ParseBlock(CompilerState *cs)
 {
 	CSFlags flags = cs->flags;
 	cs->flags &= ~CS_IGNORE_NEWLINES;
@@ -580,7 +587,7 @@ ValueDesc ParseCall(CompilerState *cs, Token *_t, i32 dst, ValueDesc fn)
 	cs->flags = flags;
 	EmitABC(cs, OP_CALL, fnr, base, nargs);
 	return (ValueDesc){.k = VREG, .r = base };  // return value goes in the register where we saved the program counter
-}
+}*/
 
 ValueDesc ParseNewLine(CompilerState *cs, Token *_t, i32 dst)
 {
@@ -607,34 +614,51 @@ ValueDesc ParseVarDecl(CompilerState *cs, Token *_t, i32 dst, ValueDesc target)
 	}
 	++cs->fs->nlocals;
 	ValueDesc v = Expression(cs, 9, target.var->r);
-	Reg r = ReifyValue(cs, v, target.var->r);
+	Reg r = ConsumeValue(cs, v);
 	if (r != target.var->r) {
-		EmitAD(cs, OP_MOVE, target.var->r, r);
+		if (v.k > VRELOCATABLE && (cs->fs->pc[-1] & 0xff) > OP_FMT_A_IS_DST) {
+			cs->fs->pc[-1] = (cs->fs->pc[-1] & ~0x0000ff00) | ((u32)target.var->r << 8);
+		} else {
+			EmitAD(cs, OP_MOVE, target.var->r, r);
+		}
 	}
-	if (dst != -1) {
-		EmitAD(cs, OP_MOVE, (Reg)dst, target.var->r);
-		return (ValueDesc){.k = VREG, .r = (Reg)dst};
-	} else {
-		return (ValueDesc){.k = VBOUND, .var = target.var};
-	}
+	return VBOUND(target.var);
 }
 
 ValueDesc ParseAssignment(CompilerState *cs, Token *_t, i32 dst, ValueDesc target)
 {
-	if (target.k != VBOUND) {
+	if (target.k == VUNBOUND) {
+		// remove from the variable table temporarily
+		// we'll redo variable lookup later in case this variable was bound in the rhs, in which case this will be reset
+		// (and if it's not we'll issue an error anyway)
+		target.var->ident.n = 0;
+	} else if (target.k != VBOUND) {
 		Raise(cs, EPARSEERROR);
 	}
 	ValueDesc v = Expression(cs, 9, target.var->r);
-	Reg r = ReifyValue(cs, v, target.var->r);
+	Reg r = ConsumeValue(cs, v);
+	// need to redo variable lookup in case this variable was bound in the rhs
+	// (e.g. x := (x = 2) + 1)
+	if (target.k == VUNBOUND) {
+		LocalVar *var;
+		for (i16 scope = cs->fs->scope; scope >= 0; --scope) {
+			if (LookupLocal(cs, &target.var->ident, scope, &var)) {
+				target = VBOUND(var);
+				break;
+			}
+		}
+		if (target.k != VBOUND) {
+			Raise(cs, EUNDEFINED);
+		}
+	}
 	if (r != target.var->r) {
-		EmitAD(cs, OP_MOVE, target.var->r, r);
+		if (v.k > VRELOCATABLE && (cs->fs->pc[-1] & 0xff) > OP_FMT_A_IS_DST) {
+			cs->fs->pc[-1] = (cs->fs->pc[-1] & ~0x0000ff00) | ((u32)target.var->r << 8);
+		} else {
+			EmitAD(cs, OP_MOVE, target.var->r, r);
+		}
 	}
-	if (dst != -1) {
-		EmitAD(cs, OP_MOVE, (Reg)dst, target.var->r);
-		return (ValueDesc){.k = VREG, .r = (Reg)dst};
-	} else {
-		return (ValueDesc){.k = VBOUND, .var = target.var};
-	}
+	return VBOUND(target.var);
 }
 
 ValueDesc ParseMonad(CompilerState *cs, Token *t, i32 dst);
@@ -650,10 +674,14 @@ struct {
 	[TEOF] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
 	[TINVALID] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
 	[TNL] = {.lbp = 0, .nud = ParseNewLine, .led = RaiseLedError},
+	[TCOMMA] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
+	[TSEMI] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
 	[TINT] = {.lbp = 0, .nud = ParseInt, .led = RaiseLedError},
 	[TIDENT] = {.lbp = 0, .nud = ParseIdent, .led = RaiseLedError},
-	[TFUN] = {.lbp = 0, .nud = ParseFun, .led = RaiseLedError},
-	[TLPAREN] = {.lbp = MONADIC_BP + 10, .nud = ParseParens, .led = ParseCall},
+	//[TFUN] = {.lbp = 0, .nud = ParseFun, .led = RaiseLedError},
+	//[TLPAREN] = {.lbp = MONADIC_BP + 10, .nud = ParseParens, .led = ParseCall},
+	[TLPAREN] = {.lbp = MONADIC_BP + 10, .nud = ParseParens, .led = RaiseLedError},
+	[TRPAREN] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
 	[TEQ] = {.lbp = 10, .nud = RaiseNudError, .led = ParseVarDecl},
 	[TASSIGN] = {.lbp = 10, .nud = RaiseNudError, .led = ParseAssignment},
 	[TPLUS] = {.lbp = 20, .nud = RaiseNudError, .led = ParseDyad},
@@ -686,10 +714,11 @@ expr_continue:
 
 #define TYPECHECK(v,t) do{if(unlikely(((v)&BE_TAG_MASK)!=(t)))Raise(cs,ETYPERR);}while(0)
 #define CHECK_NUMBER(v) do{if(unlikely(((v)>>BE_NUMBER_CHECK_SHIFT)*2!=BE_NUMBER_CHECK_CONST))Raise(cs,ETYPERR);}while(0)
+#define CHECK_NUMBER2(v1,v2) do{if(unlikely(((v1)>>BE_NUMBER_CHECK_SHIFT)+((v2)>>BE_NUMBER_CHECK_SHIFT)!=BE_NUMBER_CHECK_CONST))Raise(cs,ETYPERR);}while(0)
 
 struct {
 	Opcode op;
-	BeValue (^eval)(CompilerState *cs, BeValue w);
+	BeValue (^eval)(CompilerState *, BeValue);
 } MONADIC_OPS[] = {
 	[TMINUS] = {
 		.op = OP_NEG,
@@ -704,27 +733,60 @@ ValueDesc ParseMonad(CompilerState *cs, Token *t, i32 dst)
 	//	BeValue folded = MONADIC_OPS[t->k].eval(cs, cs->fs->constpool[w.constidx]);
 	//	cs->fs->constpool[w.constidx] = folded;
 	//}
-	Reg rw = ReifyValue(cs, w, dst);
-	EmitAD(cs, MONADIC_OPS[t->k].op, (Reg)dst, rw);
-	return (ValueDesc){.k = VREG, .r = (Reg)dst};
+	Reg rw = ConsumeValue(cs, w);
+	Reg rd = AllocReg(cs);
+	EmitAD(cs, MONADIC_OPS[t->k].op, rd, rw);
+	return VTEMP(rd);
 }
 
-Opcode DYADIC_OPS[] = {
-	[TPLUS] = OP_ADD,
-	[TMINUS] = OP_SUB,
-	[TSTAR] = OP_MUL,
-	[TPERCENT] = OP_DIV
+struct {
+	Opcode op;
+	BeValue (^eval)(CompilerState *, BeValue, BeValue);
+} DYADIC_OPS[] = {
+	[TPLUS] = {
+		.op = OP_ADD,
+		.eval = ^(CompilerState *cs, BeValue a, BeValue w) {
+			CHECK_NUMBER2(a,w);
+			return TYPEFUNCS[a >> 29].Add(cs->heap, a, w);
+		}
+	},
+	[TMINUS] = {
+		.op = OP_SUB,
+		.eval = ^(CompilerState *cs, BeValue a, BeValue w) {
+			CHECK_NUMBER2(a,w);
+			return a;  // TODO
+		}
+	},
+	[TSTAR] = {
+		.op = OP_MUL,
+		.eval = ^(CompilerState *cs, BeValue a, BeValue w) {
+			CHECK_NUMBER2(a,w);
+			return a;  // TODO
+		}
+	},
+	[TPERCENT] = {
+		.op = OP_DIV,
+		.eval = ^(CompilerState *cs, BeValue a, BeValue w) {
+			CHECK_NUMBER2(a,w);
+			return a;  // TODO
+		}
+	},
 };
 
 ValueDesc ParseDyad(CompilerState *cs, Token *t, i32 dst, ValueDesc a)
 {
-	Reg ra = ReifyValue(cs, a, dst);
 	ValueDesc w = Expression(cs, TOKEN_TABLE[t->k].lbp, -1);
-	Reg rw = ReifyValue(cs, w, -1);
-	if (w.k == VREG || w.k == VCONST) FreeReg(cs, rw);
-	Reg rdst = dst == -1 ? AllocReg(cs) : (Reg)dst;
-	EmitABC(cs, DYADIC_OPS[t->k], rdst, ra, rw);
-	return (ValueDesc){.k = VREG, .r = rdst};
+	if (a.k == VCONST && w.k == VCONST) {
+		BeValue folded = DYADIC_OPS[t->k].eval(cs, cs->fs->constpool[a.constidx], cs->fs->constpool[w.constidx]);
+		cs->fs->constpool[a.constidx] = folded;
+		--cs->fs->nextconst;
+		return VCONST(a.constidx);
+	}
+	Reg rw = ConsumeValue(cs, w);
+	Reg ra = ConsumeValue(cs, a);
+	Reg rd = AllocReg(cs);
+	EmitABC(cs, DYADIC_OPS[t->k].op, rd, ra, rw);
+	return VTEMP(rd);
 }
 
 // -------------- VM --------------
@@ -732,8 +794,6 @@ ValueDesc ParseDyad(CompilerState *cs, Token *t, i32 dst, ValueDesc a)
 typedef struct {
 	Exception exh;
 } BeVMState;
-
-#define VMFUNC __attribute__((preserve_most))
 
 VMFUNC
 _Noreturn void VM_Raise(BeError err, BeVMState *vm)
@@ -761,11 +821,7 @@ BeValue IntFuncs_AddInt(BeHeap *heap, BeValue a, BeValue w)
 	return c & ~BE_TAG_MASK;
 }
 
-struct {
-	VMFUNC BeValue (*Negate)(BeHeap *, BeValue);
-	VMFUNC BeValue (*Add)(BeHeap *, BeValue, BeValue);
-	BeValue (*AddInt)(BeHeap *, BeValue, BeValue);
-} TYPEFUNCS[] = {
+struct TypeFuncs TYPEFUNCS[] = {
 	[BE_TAG_INT >> 29] = {
 		.Negate = IntFuncs_Negate,
 		.Add = IntFuncs_Add,
@@ -776,7 +832,7 @@ struct {
 VMFUNC
 BeValue IntFuncs_Add(BeHeap *heap, BeValue a, BeValue w)
 {
-	return TYPEFUNCS[(w & BE_TAG_MASK) >> 29].AddInt(heap, a, w);
+	return TYPEFUNCS[w >> 29].AddInt(heap, a, w);
 }
 
 // platform-dependent not for correctness but to minimize the amount of register shuffling we have to do when calling
@@ -862,6 +918,7 @@ OpHandler DISPATCH_TABLE[OP_NUMOPCODE];
 
 #undef TYPECHECK
 #undef CHECK_NUMBER
+#undef CHECK_NUMBER2
 
 #define TYPECHECK(v,t) if(unlikely(((v)&BE_TAG_MASK)!=(t)))VM_Raise(ETYPERR,vm);
 #define CHECK_NUMBER(v) if(unlikely(((v)>>BE_NUMBER_CHECK_SHIFT)*2!=BE_NUMBER_CHECK_CONST))VM_Raise(ETYPERR,vm);
@@ -926,7 +983,7 @@ INSTR(I_NEG_GENERIC)
 	PROLOGUE_AD
 	BeValue vw = rbase[d];
 	CHECK_NUMBER(vw)
-	rbase[a] = TYPEFUNCS[(vw & BE_TAG_MASK) >> 29].Negate(heap, vw);
+	rbase[a] = TYPEFUNCS[vw >> 29].Negate(heap, vw);
 	NEXT()
 }
 
@@ -936,7 +993,7 @@ INSTR(I_ADD_GENERIC)
 	BeValue va = rbase[b];
 	BeValue vw = rbase[c];
 	CHECK_NUMBER2(va,vw)
-	rbase[a] = TYPEFUNCS[(va & BE_TAG_MASK) >> 29].Add(heap, va, vw);
+	rbase[a] = TYPEFUNCS[va >> 29].Add(heap, va, vw);
 	NEXT()
 }
 
@@ -952,6 +1009,7 @@ OpHandler DISPATCH_TABLE[] = {
 
 #undef TEST
 #include "win32/process.h"
+#include "win32/misc.h"
 
 void mainCRTStartup(void)
 {
@@ -1005,7 +1063,7 @@ void mainCRTStartup(void)
 
 	Advance(&cs);
 	ValueDesc v = Expression(&cs, 0, -1);
-	ReifyValue(&cs, v, -1);
+	Reg rfinal = ConsumeValue(&cs, v);
 	EmitAD(&cs, OP_HALT, 0, 0);
 	EmitAD(&cs, OP_HALT, 0, 0);  // need two since the load of next_next can go over the actual end of the bytecode
 
@@ -1059,6 +1117,7 @@ void mainCRTStartup(void)
 	for (i32 i = 0; i < fs->maxreg; ++i) {
 		PutLine(&stdout, "r", i, " contents: ", regfile[i]);
 	}
+	PutLine(&stdout, "rfinal: r", rfinal, ": ", regfile[rfinal]);
 
 	BeDestroyHeap(cs.heap);
 	ExitProcess(0);

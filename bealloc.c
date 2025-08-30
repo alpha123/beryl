@@ -178,12 +178,9 @@ struct BeHeapInternal *rpmalloc_get_heap_for_ptr(void *ptr);
 #pragma push_macro("__stdcall")
 #undef __stdcall
 #define __stdcall __attribute__((ms_abi))
-#include "win32/process.h"
-#include "win32/file.h"
+#include "win32/file.h"  // IWYU pragma: keep
 #include "win32/io.h"
 #include "win32/sysinfo.h"
-#include "win32/dbghelp.h"
-#include "win32/misc.h"
 #pragma pop_macro("__stdcall")
 #undef align
 #pragma clang diagnostic pop
