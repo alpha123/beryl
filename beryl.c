@@ -10,7 +10,7 @@ typedef enum {
 	EOK,
 	EMEM,
 	EBADTOKEN, EPARSEERROR,
-	EBCTOOLONG, EMAXREG, ETOOMANYLOCALS, ETOOMANYCONST, EUNDEFINED, EREDECL,
+	EBCTOOLONG, EMAXREG, ETOOMANYLOCALS, ETOOMANYCONST, EARGLIMITEXCEEDED, EUNDEFINED, EREDECL,
 	ETYPERR, EARGMISMATCH
 } BeError;
 
@@ -233,19 +233,19 @@ struct StringFmt OpcodeName(Opcode op)
 	}
 }
 
-void Disassemble(struct IoBuf *iobuf, Instr inst)
+void Disassemble(struct IoBuf *iobuf, Instr ins)
 {
 	const char ws[] = "          \t";
-	struct StringFmt opname = OpcodeName(inst & 0xff);
+	struct StringFmt opname = OpcodeName(ins & 0xff);
 	struct StringFmt pad = $S(ssizeof(ws) - (opname.n - 2), ws + (opname.n - 2));
-	switch (OPCODE_FORMATS[inst & 0xff])
+	switch (OPCODE_FORMATS[ins & 0xff])
 	{
 	case OP_FMT_000: PutLine(iobuf, opname); break;
-	case OP_FMT_A: PutLine(iobuf, opname, pad, "r",inst >> 8); break;
-	case OP_FMT_AK: PutLine(iobuf, opname, pad, "r",(inst >> 8) & 0xff, "\t\tk",inst >> 16); break;
-	case OP_FMT_AC: PutLine(iobuf, opname, pad, "r",(inst >> 8) & 0xff, "\t\tr",inst >> 16); break;
-	case OP_FMT_ABC: PutLine(iobuf, opname, pad, "r",(inst >> 8) & 0xff, "\tr",(inst >> 16) & 0xff, "\tr",inst >> 24); break;
-	case OP_FMT_ABI: PutLine(iobuf, opname, pad, "r",(inst >> 8) & 0xff, "\tr",(inst >> 16) & 0xff, "\t#",inst >> 24); break;
+	case OP_FMT_A: PutLine(iobuf, opname, pad, "r",ins >> 8); break;
+	case OP_FMT_AK: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\t\tk",ins >> 16); break;
+	case OP_FMT_AC: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\t\tr",ins >> 16); break;
+	case OP_FMT_ABC: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\tr",(ins >> 16) & 0xff, "\tr",ins >> 24); break;
+	case OP_FMT_ABI: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\tr",(ins >> 16) & 0xff, "\t#",ins >> 24); break;
 	}
 }
 
@@ -330,13 +330,13 @@ i16 PushConstant(CompilerState *cs, BeValue constant)
 	return idx;
 }
 
-void Emit(CompilerState *cs, Instr inst)
+void Emit(CompilerState *cs, Instr ins)
 {
 	if ((uptr)cs->fs->pc >= (uptr)cs->arenabase + BE_COMPILER_ARENA_Z) {
 		Raise(cs, EBCTOOLONG);
 	}
 	++cs->arenanext;
-	*cs->fs->pc++ = inst;
+	*cs->fs->pc++ = ins;
 }
 
 void EmitAD(CompilerState *cs, Opcode op, Reg a, u16 d)
@@ -361,6 +361,12 @@ void FreeReg(CompilerState *cs, Reg r)
 	if (cs->fs->nextreg - r == 1) {
 		--cs->fs->nextreg;
 	}
+}
+
+void FreeRegsTo(CompilerState *cs, Reg r)
+{
+	assert(cs->fs->nextreg > r);
+	cs->fs->nextreg = r;
 }
 
 i32 LookupLocal(CompilerState *cs, Identifier *ident, i16 scope, LocalVar **out)
@@ -426,6 +432,15 @@ Reg ConsumeValue(CompilerState *cs, ValueDesc v)
 	}
 }
 
+void Relocate(CompilerState *cs, Reg dst, Reg src, ValueKind srck, Instr *ins)
+{
+	if (srck > VRELOCATABLE && OPCODE_FORMATS[*ins & 0xff] > OP_FMT_A_IS_DST) {
+		*ins = (*ins & ~0x0000ff00) | ((u32)dst << 8);
+	} else {
+		EmitAD(cs, OP_MOVE, dst, src);
+	}
+}
+
 void Advance(CompilerState *cs)
 {
 	ssz read = ReadToken(cs->n, cs->s, &cs->t);
@@ -473,34 +488,34 @@ ValueDesc ParseIdent(CompilerState *cs, Token *t)
 	return (ValueDesc){.k = VUNBOUND, .var = var};
 }
 
-/*ValueDesc ParseBlock(CompilerState *cs)
+ValueDesc ParseBlock(CompilerState *cs)
 {
 	CSFlags flags = cs->flags;
 	cs->flags &= ~CS_IGNORE_NEWLINES;
 	Reg r;
 	if (cs->t.k == TCOLON) {
 		Advance(cs);
-		ValueDesc v = Expression(cs, 0, -1);
-		r = ReifyValue(cs, v, -1);
+		ValueDesc v = Expression(cs, 0);
+		r = ConsumeValue(cs, v);
 	} else {
 		if (cs->t.k == TEND) Raise(cs, EPARSEERROR);
 		while (cs->t.k != TEND) {
-			ValueDesc v = Expression(cs, 0, -1);
-			r = ReifyValue(cs, v, -1);
+			ValueDesc v = Expression(cs, 0);
+			r = ConsumeValue(cs, v);
 			if (cs->t.k == TNL) Advance(cs);
 			else Consume(cs, TSEMI);
 		}
 		Advance(cs);  // TEND
 	}
 	cs->flags = flags;
-	return (ValueDesc){.k = VREG, .r = r};
+	return VTEMP(r);
 }
 
-ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
+ValueDesc ParseFun(CompilerState *cs, Token *_t)
 {
 	Token namet = cs->t;
 	Consume(cs, TIDENT);
-	ValueDesc name = ParseIdent(cs, &namet, -1);
+	ValueDesc name = ParseIdent(cs, &namet);
 	if (name.k == VBOUND) {
 		Raise(cs, EREDECL);
 	}
@@ -523,22 +538,27 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 	u8 nargs = 0;
 	if (cs->t.k == TIDENT) {
 		do {
+			// we have 256 registers but the number of args is encoded in an 8-bit field in the call instruction so we
+			// only support 0-255 arguments
+			if (nargs++ == 255) {
+				Raise(cs, EARGLIMITEXCEEDED);
+			}
 			Token paramt = cs->t;
 			Consume(cs, TIDENT);
-			ValueDesc param = ParseIdent(cs, &paramt, nargs);
-			assert(param.var->r == nargs);
+			ValueDesc param = ParseIdent(cs, &paramt);
+			assert(param.var->r == nargs-1);
 			if (param.k != VUNBOUND) {
 				Raise(cs, EREDECL);
 			}
-			++nargs;
 		} while (cs->t.k == TCOMMA && (Advance(cs),1));  // TODO cant have newlines between arguments… whatever for now
 	}
 	Consume(cs, TRPAREN);
 	ValueDesc ret = ParseBlock(cs);
-	assert(ret.k == VREG);
+	assert(ret.k == VTEMP);
 	EmitAD(cs, OP_RET, ret.r, 0);
-	EmitAD(cs, OP_HALT, 0, 0);  // extra instruction since the load of next_next can read over the end of the actual
-	                            // bytecode due to interpreter pipelining
+	// insert an extra instruction since the load of next_next can read over the end of the actual bytecode due to
+	// interpreter pipelining
+	EmitAD(cs, OP_HALT, 0, 0);
 	cs->flags = flags;
 	ssz bcoffset = sizeof(BeFun) + fs->nextconst * sizeof(BeValue);
 	ssz bcsize = (ptrdiff)fs->pc - (ptrdiff)fs->bcbase;
@@ -553,42 +573,50 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t, i32 dst)
 	cs->arenanext = (u8 *)fs;
 	++fun->obj.rc;
 	i16 ki = PushConstant(cs, BeFromFun(cs->heap, fun));
-	return (ValueDesc){.k = VCONST, .constidx = ki};
+	EmitAD(cs, OP_LOADCONST, name.var->r, ki);
+	return VBOUND(name.var);
 }
 
-ValueDesc ParseCall(CompilerState *cs, Token *_t, i32 dst, ValueDesc fn)
+ValueDesc ParseCall(CompilerState *cs, Token *_t, ValueDesc fn)
 {
 	CSFlags flags = cs->flags;
 	cs->flags |= CS_IGNORE_NEWLINES;
-	Reg fnr = ReifyValue(cs, fn, -1);
-	// set up stack frame
-	Reg base = AllocReg(cs);  // return value, pc pointer lo
-	(void)AllocReg(cs);  // pc pointer hi
-	(void)AllocReg(cs);  // base register lo
-	(void)AllocReg(cs);  // base register hi
-	(void)AllocReg(cs);  // constant pool pointer lo
-	(void)AllocReg(cs);  // constant pool pointer hi
+	Reg fnr = ConsumeValue(cs, fn);
 	u8 nargs = 0;
+	u8 args_r[256];
+	u8 args_k[256];
+	Instr *args_pc[256];
 	while (cs->t.k != TRPAREN) {
-		++nargs;
-		Reg argr = AllocReg(cs);
-		ValueDesc v = Expression(cs, 0, argr);
-		Reg actual = ReifyValue(cs, v, argr);
-		if (actual != argr) {
-			EmitAD(cs, OP_MOVE, argr, actual);
+		// we have 256 registers but the number of args is encoded in an 8-bit field in the call instruction so we only
+		// support 0-255 arguments
+		if (nargs == 255) {
+			Raise(cs, EARGLIMITEXCEEDED);
 		}
+		ValueDesc v = Expression(cs, 0);
+		Reg r = ConsumeValue(cs, v);
+		args_r[nargs] = r;
+		args_k[nargs] = (u8)v.k; assert(v.k < 256);
+		args_pc[nargs++] = &cs->fs->pc[-1];
 		if (cs->t.k != TRPAREN) {
 			Consume(cs, TCOMMA);
 		}
 	}
 	Advance(cs);  // TRPAREN
-	for (Reg r = (Reg)cs->fs->nextreg; --r > base;) {  // ok since ->nextreg is >=1 since we allocated above
-		FreeReg(cs, r);
+	// set up stack frame
+	Reg base = AllocReg(cs);  // return value, pc pointer lo
+	Reg framebegin = AllocReg(cs);  // pc pointer hi
+	(void)AllocReg(cs);  // base register lo
+	(void)AllocReg(cs);  // base register hi
+	(void)AllocReg(cs);  // constant pool pointer lo
+	(void)AllocReg(cs);  // constant pool pointer hi
+	for (u8 i = 0; i < nargs; ++i) {
+		Relocate(cs, AllocReg(cs), args_r[i], args_k[i], args_pc[i]);
 	}
-	cs->flags = flags;
 	EmitABC(cs, OP_CALL, fnr, base, nargs);
-	return (ValueDesc){.k = VREG, .r = base };  // return value goes in the register where we saved the program counter
-}*/
+	FreeRegsTo(cs, framebegin);
+	cs->flags = flags;
+	return VTEMP(base);  // return value goes in the register where we saved the program counter
+}
 
 ValueDesc ParseNewLine(CompilerState *cs, Token *_t)
 {
@@ -617,11 +645,7 @@ ValueDesc ParseVarDecl(CompilerState *cs, Token *_t, ValueDesc lhs)
 	ValueDesc rhs = Expression(cs, 9);
 	Reg rhs_r = ConsumeValue(cs, rhs);
 	if (rhs_r != lhs.var->r) {
-		if (rhs.k > VRELOCATABLE && OPCODE_FORMATS[cs->fs->pc[-1] & 0xff] > OP_FMT_A_IS_DST) {
-			cs->fs->pc[-1] = (cs->fs->pc[-1] & ~0x0000ff00) | ((u32)lhs.var->r << 8);
-		} else {
-			EmitAD(cs, OP_MOVE, lhs.var->r, rhs_r);
-		}
+		Relocate(cs, lhs.var->r, rhs_r, rhs.k, &cs->fs->pc[-1]);
 	}
 	return VBOUND(lhs.var);
 }
@@ -654,11 +678,7 @@ ValueDesc ParseAssignment(CompilerState *cs, Token *_t, ValueDesc lhs)
 		}
 	}
 	if (rhs_r != lhs.var->r) {
-		if (rhs.k > VRELOCATABLE && OPCODE_FORMATS[cs->fs->pc[-1] & 0xff] > OP_FMT_A_IS_DST) {
-			cs->fs->pc[-1] = (cs->fs->pc[-1] & ~0x0000ff00) | ((u32)lhs.var->r << 8);
-		} else {
-			EmitAD(cs, OP_MOVE, lhs.var->r, rhs_r);
-		}
+		Relocate(cs, lhs.var->r, rhs_r, rhs.k, &cs->fs->pc[-1]);
 	}
 	return VBOUND(lhs.var);
 }
@@ -680,9 +700,8 @@ struct {
 	[TSEMI] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
 	[TINT] = {.lbp = 0, .nud = ParseInt, .led = RaiseLedError},
 	[TIDENT] = {.lbp = 0, .nud = ParseIdent, .led = RaiseLedError},
-	//[TFUN] = {.lbp = 0, .nud = ParseFun, .led = RaiseLedError},
-	//[TLPAREN] = {.lbp = MONADIC_BP + 10, .nud = ParseParens, .led = ParseCall},
-	[TLPAREN] = {.lbp = MONADIC_BP + 10, .nud = ParseParens, .led = RaiseLedError},
+	[TFUN] = {.lbp = 0, .nud = ParseFun, .led = RaiseLedError},
+	[TLPAREN] = {.lbp = MONADIC_BP + 10, .nud = ParseParens, .led = ParseCall},
 	[TRPAREN] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
 	[TEQ] = {.lbp = 10, .nud = RaiseNudError, .led = ParseVarDecl},
 	[TASSIGN] = {.lbp = 10, .nud = RaiseNudError, .led = ParseAssignment},
@@ -1084,16 +1103,16 @@ void mainCRTStartup(void)
 	IoBufFlush(&stdout);
 
 	for (Instr *i = fs->bcbase; i < fs->pc; ++i) {
-		Instr inst = *i;
-		Disassemble(&stdout, inst);
+		Instr ins = *i;
+		Disassemble(&stdout, ins);
 	}
 
 	void (^PrintFun)(BeFun *) = ^(BeFun *f) {
 		PutLine((struct IoBuf *)&stdout, "\nfunction:");
 		for (ix i = 0;; ++i) {
-			Instr inst = f->bc[i];
-			Disassemble((struct IoBuf *)&stdout, inst);
-			if ((inst & 0xff) == 0) {
+			Instr ins = f->bc[i];
+			Disassemble((struct IoBuf *)&stdout, ins);
+			if ((ins & 0xff) == 0) {
 				break;
 			}
 		}
