@@ -838,13 +838,13 @@ BeValue IntFuncs_Add(BeHeap *heap, BeValue a, BeValue w);
 
 BeValue IntFuncs_AddInt(BeHeap *heap, BeValue a, BeValue w)
 {
-	// This is one instruction shorter than ((a << 3) + (w << 3)) >> 3 and branching on overflow (i.e. using
-	// ~__builtin_add_overflow()~), but probably the same cycle count (consider checking with llvm-mca)
-	BeValue c = a + w;
-	if (c > BE_INT_MAX) {
+	// note adding and comparing against BE_INT_MAX doesn't work for negative numbers, we do have to do the shift i
+	// think
+	i32 c;
+	if (__builtin_sadd_overflow(a << 3, w << 3, &c)) {
 		assert(0);  // TODO
 	}
-	return c & ~BE_TAG_MASK;
+	return (BeValue)c >> 3;
 }
 
 struct TypeFuncs TYPEFUNCS[] = {

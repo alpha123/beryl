@@ -16,10 +16,10 @@ TestSanityChecks = {}
 local checks = {
 	["x := (x = 1) + (y = x + 1) + x + y"] = 6,
 	["(fun f(x,y) x + y; end)(2,3)"] = 5,
-	--["x := (x = 2) + -x"] = 0,
+	["x := (x = 2) + -x"] = 0,
 	["(fun f(x,y) fun g(a,b) a+b+3; end; g(x,y); end)(2,3)"] = 8,
 	["(fun f(x,y) x+y; end)(x=1, x)"] = 2,
-	--["-1 + -2 + -3 + -4 + -5"] = -15
+	["-1 + -2 + -3 + -4 + -5"] = -15
 }
 
 local heap = beryl.BeCreateHeap()
@@ -27,7 +27,7 @@ local v = ffi.new("uint32_t[1]")
 for s,x in pairs(checks) do
 	TestSanityChecks["test: " .. s] = function ()
 		lu.assertEquals(beryl.BeEval(heap,#s,s,v),0)
-		lu.assertEquals(v[0],x)
+		lu.assertEquals(v[0],bit.band(x,0x1fffffff))
 	end
 end
 
