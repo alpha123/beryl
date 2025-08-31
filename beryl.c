@@ -262,7 +262,8 @@ typedef struct {
 	BeValue constpool[];
 } BeFun;
 
-_Static_assert(sizeof(BeValue) % _Alignof(Instr) == 0);  // bc is placed immediately after constpool above, make sure it is aligned
+// bc is placed immediately after constpool above, make sure it is aligned
+_Static_assert(sizeof(BeValue) % _Alignof(Instr) == 0);
 
 __attribute__((always_inline))
 BeValue BeFromFun(const BeHeap *heap, const BeFun *fun)
@@ -559,7 +560,7 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 	// interpreter pipelining
 	EmitAD(cs, OP_HALT, 0, 0);
 	cs->flags = flags;
-	ssz bcoffset = sizeof(BeFun) + fs->nextconst * sizeof(BeValue);
+	ssz bcoffset = sizeof(BeFun) + (fs->nextconst - 1) * sizeof(BeValue);
 	ssz bcsize = (ptrdiff)fs->pc - (ptrdiff)fs->bcbase;
 	BeFun *fun = rpmalloc_heap_alloc(cs->heap, bcoffset + bcsize);
 	fun->z = bcoffset + bcsize;
@@ -977,12 +978,12 @@ INSTR(I_CALL)
 	TYPECHECK(fv, BE_TAG_FUN)
 	BeFun *f = BeToFun(heap, fv);
 	if (unlikely(c != f->nargs)) VM_Raise(EARGMISMATCH, vm);
-	((void **)(rbase + b))[0] = pc;
+	((void **)(rbase + b))[0] = pc - 1;
 	((void **)(rbase + b))[1] = rbase;
 	((void **)(rbase + b))[2] = constpool;
 	Instr start = f->bc[0];
 	__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
-		f->bc, rbase + b + 6,
+		f->bc + 1, rbase + b + 6,
 		DISPATCH_TABLE[f->bc[1] & 0xff], (start >> 8) & 0xff, start >> 16,
 		f->constpool, vm, heap
 	);
@@ -998,7 +999,7 @@ INSTR(I_RET)
 	rbase[-6] = rbase[a];
 	Instr start = up_pc[0];
 	__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
-		up_pc, up_rbase,
+		up_pc + 1, up_rbase,
 		DISPATCH_TABLE[up_pc[1] & 0xff], (start >> 8) & 0xff, start >> 16,
 		up_constpool, vm, heap
 	);
@@ -1075,6 +1076,29 @@ BeError BeEval(BeHeap *h, ssz n, u8 s[n], BeValue *out)
 #include "win32/process.h"
 #include "win32/misc.h"
 
+void PrintFun(struct IoBuf *stdout, BeHeap *heap, BeFun *f)
+{
+	PutLine(stdout, "\nfunction ", (void *)f, ":");
+	BeFun *funcs[8];
+	ix funci = 0;
+	Format(stdout, "constants: ");
+	for (ix i = 0; i < ((ptrdiff)f->bc - (ptrdiff)f->constpool) / ssizeof(BeValue); ++i) {
+		BeValue v = f->constpool[i];
+		switch (v & BE_TAG_MASK)
+		{
+		case BE_TAG_INT: Format(stdout, BeToInt(v), " "); break;
+		case BE_TAG_FUN: Format(stdout, "<function ", (void *)(funcs[funci++] = BeToFun(heap, v)), "> "); break;
+		}
+	}
+	Format(stdout, "\n\n");
+	IoBufFlush(stdout);
+	for (ix i = 0; i < (f->z - ((ptrdiff)f->bc - (ptrdiff)f)) / ssizeof(Instr); ++i) {
+		Instr ins = f->bc[i];
+		Disassemble(stdout, ins);
+	}
+	DO(funci, PrintFun(stdout, heap, funcs[i]));
+};
+
 void mainCRTStartup(void)
 {
 	u8 buf[512] = {0};
@@ -1150,18 +1174,7 @@ void mainCRTStartup(void)
 		Disassemble(&stdout, ins);
 	}
 
-	void (^PrintFun)(BeFun *) = ^(BeFun *f) {
-		PutLine((struct IoBuf *)&stdout, "\nfunction:");
-		for (ix i = 0;; ++i) {
-			Instr ins = f->bc[i];
-			Disassemble((struct IoBuf *)&stdout, ins);
-			if ((ins & 0xff) == 0) {
-				break;
-			}
-		}
-	};
-
-	DO(funci, PrintFun(funcs[i]));
+	DO(funci, PrintFun(&stdout, cs.heap, funcs[i]));
 
 	BeVMState vm = {0};
 	if ((err = Catch(&vm.exh))) {

@@ -24,5 +24,9 @@ LIBS := -lkernel32
 %.dll: %.c
 	clang $(C_FLAGS) $(LINK_FLAGS) -shared -o $@ $< -DTEST $(LIBS) $(LDFLAGS)
 
+.PHONY: test
+test: beryl.dll
+	../test/luajit.exe test/sanity.lua
+
 %:
 	clang $(C_FLAGS) $(LINK_FLAGS) -o $@.exe $@.c $(LIBS) $(LDFLAGS)

@@ -19,7 +19,8 @@ local checks = {
 	["x := (x = 2) + -x"] = 0,
 	["(fun f(x,y) fun g(a,b) a+b+3; end; g(x,y); end)(2,3)"] = 8,
 	["(fun f(x,y) x+y; end)(x=1, x)"] = 2,
-	["-1 + -2 + -3 + -4 + -5"] = -15
+	["-1 + -2 + -3 + -4 + -5"] = -15,
+	["(fun f(x,y): x+y+2)(2,3)"] = 7
 }
 
 local heap = beryl.BeCreateHeap()
