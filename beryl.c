@@ -192,7 +192,13 @@ float BeToFloat(BeValue v)
 struct TypeFuncs {
 	VMFUNC BeValue (*Negate)(BeHeap *, BeValue);
 	VMFUNC BeValue (*Add)(BeHeap *, BeValue, BeValue);
+	VMFUNC BeValue (*Sub)(BeHeap *, BeValue, BeValue);
+	VMFUNC BeValue (*Mul)(BeHeap *, BeValue, BeValue);
+	VMFUNC BeValue (*Div)(BeHeap *, BeValue, BeValue);
 	BeValue (*AddInt)(BeHeap *, BeValue, BeValue);
+	BeValue (*SubInt)(BeHeap *, BeValue, BeValue);
+	BeValue (*MulInt)(BeHeap *, BeValue, BeValue);
+	BeValue (*DivInt)(BeHeap *, BeValue, BeValue);
 };
 struct TypeFuncs TYPEFUNCS[];
 
@@ -743,17 +749,18 @@ struct {
 } MONADIC_OPS[] = {
 	[TMINUS] = {
 		.op = OP_NEG,
-		.eval = ^(CompilerState *cs, BeValue w) { TYPECHECK(w, BE_TAG_INT); return BeFromInt(-BeToInt(w)); }
+		.eval = ^(CompilerState *cs, BeValue w) { CHECK_NUMBER(w); return TYPEFUNCS[w >> 29].Negate(cs->heap, w); }
 	}
 };
 
 ValueDesc ParseMonad(CompilerState *cs, Token *t)
 {
 	ValueDesc w = Expression(cs, MONADIC_BP);
-	//if (w.k == VCONST) {
-	//	BeValue folded = MONADIC_OPS[t->k].eval(cs, cs->fs->constpool[w.constidx]);
-	//	cs->fs->constpool[w.constidx] = folded;
-	//}
+	if (w.k == VCONST) {
+		BeValue folded = MONADIC_OPS[t->k].eval(cs, cs->fs->constpool[w.constidx]);
+		cs->fs->constpool[w.constidx] = folded;
+		return VCONST(w.constidx);
+	}
 	Reg rw = ConsumeValue(cs, w);
 	Reg rd = AllocReg(cs);
 	EmitAD(cs, MONADIC_OPS[t->k].op, rd, rw);
@@ -775,21 +782,21 @@ struct {
 		.op = OP_SUB,
 		.eval = ^(CompilerState *cs, BeValue a, BeValue w) {
 			CHECK_NUMBER2(a,w);
-			return a;  // TODO
+			return TYPEFUNCS[a >> 29].Sub(cs->heap, a, w);
 		}
 	},
 	[TSTAR] = {
 		.op = OP_MUL,
 		.eval = ^(CompilerState *cs, BeValue a, BeValue w) {
 			CHECK_NUMBER2(a,w);
-			return a;  // TODO
+			return TYPEFUNCS[a >> 29].Mul(cs->heap, a, w);
 		}
 	},
 	[TPERCENT] = {
 		.op = OP_DIV,
 		.eval = ^(CompilerState *cs, BeValue a, BeValue w) {
 			CHECK_NUMBER2(a,w);
-			return a;  // TODO
+			return TYPEFUNCS[a >> 29].Div(cs->heap, a, w);
 		}
 	},
 };
@@ -835,7 +842,28 @@ BeValue IntFuncs_Negate(BeHeap *_heap, BeValue w)
 // or something like that)
 
 VMFUNC
-BeValue IntFuncs_Add(BeHeap *heap, BeValue a, BeValue w);
+BeValue IntFuncs_Add(BeHeap *heap, BeValue a, BeValue w)
+{
+	return TYPEFUNCS[w >> 29].AddInt(heap, a, w);
+}
+
+VMFUNC
+BeValue IntFuncs_Sub(BeHeap *heap, BeValue a, BeValue w)
+{
+	return TYPEFUNCS[w >> 29].SubInt(heap, a, w);
+}
+
+VMFUNC
+BeValue IntFuncs_Mul(BeHeap *heap, BeValue a, BeValue w)
+{
+	return TYPEFUNCS[w >> 29].MulInt(heap, a, w);
+}
+
+VMFUNC
+BeValue IntFuncs_Div(BeHeap *heap, BeValue a, BeValue w)
+{
+	return TYPEFUNCS[w >> 29].DivInt(heap, a, w);
+}
 
 BeValue IntFuncs_AddInt(BeHeap *heap, BeValue a, BeValue w)
 {
@@ -848,19 +876,42 @@ BeValue IntFuncs_AddInt(BeHeap *heap, BeValue a, BeValue w)
 	return (BeValue)c >> 3;
 }
 
+BeValue IntFuncs_SubInt(BeHeap *heap, BeValue a, BeValue w)
+{
+	i32 c;
+	if (__builtin_ssub_overflow((i32)a << 3 >> 3, (i32)w << 3 >> 3, &c)) {
+		assert(0);  // TODO
+	}
+	return (BeValue)c & ~BE_TAG_MASK;
+}
+
+BeValue IntFuncs_MulInt(BeHeap *heap, BeValue a, BeValue w)
+{
+	i32 c;
+	if (__builtin_smul_overflow((i32)a << 3 >> 3, (i32)w << 3 >> 3, &c)) {
+		assert(0);  // TODO
+	}
+	return (BeValue)c & ~BE_TAG_MASK;
+}
+
+BeValue IntFuncs_DivInt(BeHeap *heap, BeValue a, BeValue w)
+{
+	return ((i32)a << 3 >> 3) / ((i32)w << 3 >> 3) & ~BE_TAG_MASK;
+}
+
 struct TypeFuncs TYPEFUNCS[] = {
 	[BE_TAG_INT >> 29] = {
 		.Negate = IntFuncs_Negate,
 		.Add = IntFuncs_Add,
+		.Sub = IntFuncs_Sub,
+		.Mul = IntFuncs_Mul,
+		.Div = IntFuncs_Div,
 		.AddInt = IntFuncs_AddInt,
+		.SubInt = IntFuncs_SubInt,
+		.MulInt = IntFuncs_MulInt,
+		.DivInt = IntFuncs_DivInt,
 	}
 };
-
-VMFUNC
-BeValue IntFuncs_Add(BeHeap *heap, BeValue a, BeValue w)
-{
-	return TYPEFUNCS[w >> 29].AddInt(heap, a, w);
-}
 
 // platform-dependent not for correctness but to minimize the amount of register shuffling we have to do when calling
 // from the VM to runtime functions.
@@ -1024,6 +1075,36 @@ INSTR(I_ADD_GENERIC)
 	NEXT()
 }
 
+INSTR(I_SUB_GENERIC)
+{
+	PROLOGUE_ABC
+	BeValue va = rbase[b];
+	BeValue vw = rbase[c];
+	CHECK_NUMBER2(va,vw)
+	rbase[a] = TYPEFUNCS[va >> 29].Sub(heap, va, vw);
+	NEXT()
+}
+
+INSTR(I_MUL_GENERIC)
+{
+	PROLOGUE_ABC
+	BeValue va = rbase[b];
+	BeValue vw = rbase[c];
+	CHECK_NUMBER2(va,vw)
+	rbase[a] = TYPEFUNCS[va >> 29].Mul(heap, va, vw);
+	NEXT()
+}
+
+INSTR(I_DIV_GENERIC)
+{
+	PROLOGUE_ABC
+	BeValue va = rbase[b];
+	BeValue vw = rbase[c];
+	CHECK_NUMBER2(va,vw)
+	rbase[a] = TYPEFUNCS[va >> 29].Div(heap, va, vw);
+	NEXT()
+}
+
 OpHandler DISPATCH_TABLE[] = {
 	[OP_HALT] = I_HALT,
 	[OP_LOADCONST] = I_LOADCONST,
@@ -1032,6 +1113,9 @@ OpHandler DISPATCH_TABLE[] = {
 	[OP_RET] = I_RET,
 	[OP_NEG] = I_NEG_GENERIC,
 	[OP_ADD] = I_ADD_GENERIC,
+	[OP_SUB] = I_SUB_GENERIC,
+	[OP_MUL] = I_MUL_GENERIC,
+	[OP_DIV] = I_DIV_GENERIC,
 };
 
 BE_EXPORT
