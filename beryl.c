@@ -313,7 +313,7 @@ typedef struct {
 	Exception exh;
 	Token t;
 	ssz n;
-	u8 *s;
+	const u8 *s;
 	u8 *arenabase;
 	u8 *arenanext;
 	BeHeap *heap;
@@ -1119,7 +1119,7 @@ OpHandler DISPATCH_TABLE[] = {
 };
 
 BE_EXPORT
-BeError BeEval(BeHeap *h, ssz n, u8 s[n], BeValue *out)
+BeError BeEval(BeHeap *h, ssz n, const u8 s[n], BeValue *out)
 {
 	u8 fsbuf[sizeof(FunctionState) + sizeof(Instr) * 512] = {0};
 	FunctionState *fs = (FunctionState *)fsbuf;

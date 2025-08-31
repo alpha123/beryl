@@ -28,7 +28,7 @@ LIBS := -lkernel32
 
 .PHONY: test
 test: beryl.dll
-	../test/luajit.exe test/sanity.lua
+	cd test && luajit.exe sanity.lua
 
 %:
 	clang $(C_FLAGS) $(LINK_FLAGS) -o $@.exe $@.c $(LIBS) $(LDFLAGS)

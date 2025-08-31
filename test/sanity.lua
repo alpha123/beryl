@@ -1,7 +1,4 @@
-package.path = "../test/?.lua;" .. package.path
-
 local ffi = require "ffi"
-local lc = require "luacheck.core"
 local lu = require "luaunit"
 
 ffi.cdef[[
@@ -9,7 +6,7 @@ void *BeCreateHeap();
 void BeDestroyHeap(void *);
 int BeEval(void *, ssize_t, const uint8_t *, uint32_t *);
 ]]
-local beryl = ffi.load "beryl.dll"
+local beryl = ffi.load "../beryl"
 
 TestSanityChecks = {}
 
@@ -25,6 +22,9 @@ local checks = {
 	["(x=-2)*(y=3) + (z=-4)*(w=5)"] = -26,
 	["(x=5)%(x-3)"] = 2,
 	["(fun f(x): (x+x)%2)(3)"] = 3,
+	["(fun f(g,x): g(x,2))(fun g(x,y):x+y,3)"] = 5,
+	["--(x=2)"] = 2,
+	["---(x=2)"] = -2,
 }
 
 local heap = beryl.BeCreateHeap()
