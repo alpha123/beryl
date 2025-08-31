@@ -18,9 +18,11 @@ LINK_FLAGS := -mwindows -mno-stack-arg-probe -Xlinker --stack=0x200000,0x200000 
 
 LIBS := -lkernel32
 
+# for disassembly in emacs https://github.com/jart/disaster
 %.o: %.c
 	clang $(C_FLAGS) -g3 -gdwarf-5 -o $@ -c $<
 
+# for the test suite
 %.dll: %.c
 	clang $(C_FLAGS) $(LINK_FLAGS) -shared -o $@ $< -DTEST $(LIBS) $(LDFLAGS)
 

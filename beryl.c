@@ -978,7 +978,7 @@ INSTR(I_CALL)
 	TYPECHECK(fv, BE_TAG_FUN)
 	BeFun *f = BeToFun(heap, fv);
 	if (unlikely(c != f->nargs)) VM_Raise(EARGMISMATCH, vm);
-	((void **)(rbase + b))[0] = pc - 1;
+	((void **)(rbase + b))[0] = pc;
 	((void **)(rbase + b))[1] = rbase;
 	((void **)(rbase + b))[2] = constpool;
 	Instr start = f->bc[0];
@@ -997,10 +997,10 @@ INSTR(I_RET)
 	BeValue *up_rbase = ((void **)rbase)[-2];
 	BeValue *up_constpool = ((void **)rbase)[-1];
 	rbase[-6] = rbase[a];
-	Instr start = up_pc[0];
+	Instr start = up_pc[-1];
 	__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
-		up_pc + 1, up_rbase,
-		DISPATCH_TABLE[up_pc[1] & 0xff], (start >> 8) & 0xff, start >> 16,
+		up_pc, up_rbase,
+		DISPATCH_TABLE[up_pc[0] & 0xff], (start >> 8) & 0xff, start >> 16,
 		up_constpool, vm, heap
 	);
 }
