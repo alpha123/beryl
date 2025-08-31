@@ -95,7 +95,10 @@ size_t rpmalloc_usable_size(void *ptr);
 
 //! Heap API is implemented with the strict assumption that only one single thread will call heap functions for a given
 //  heap at any given time, no functions are thread safe.
+BE_EXPORT
 BeHeap *BeCreateHeap(void);
+
+BE_EXPORT
 void BeDestroyHeap(BeHeap *heap);
 
 //! Allocate a memory block of at least the given size using the given heap.
@@ -1482,6 +1485,7 @@ const rpmalloc_config_t *rpmalloc_config(void)
 
 _Static_assert(sizeof(BeHeapInternal) < 64*1024);
 
+BE_EXPORT
 BeHeap *BeCreateHeap(void)
 {
 	// memory returned by VirtualAlloc is zero initialized
@@ -1500,6 +1504,7 @@ BeHeap *BeCreateHeap(void)
 	return (BeHeap *)aligned;
 }
 
+BE_EXPORT
 void BeDestroyHeap(BeHeap *heap)
 {
 	i32 ok = VirtualFree(heap[-1].base, 0, MEM_RELEASE);

@@ -121,17 +121,4 @@ void FormatDouble(struct IoBuf *buf, double d)
 	FormatDoubleFmt(buf, $F(d, 16));
 }
 
-#if TEST
-int mainCRTStartup(void)
-{
-	u8 buf[512] = {0};
-	HANDLE h = GetStdHandle((DWORD)-11); 
-	struct IoBuf stdout = {.cap = ssizeof(buf), .b = buf, .h = h, .n = 0, .err = 0};
-
-	u8 world[5] = {'w','o','r','l','d'};
-	PutLine(&stdout, "hello ", 42, $S(5,world), " ", -50);
-	return 0;
-}
-#endif
-
 ASSUME_NONNULL_END

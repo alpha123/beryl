@@ -311,7 +311,6 @@ typedef struct {
 	u8 *arenanext;
 	BeHeap *heap;
 	FunctionState *fs;
-	BeError err;
 	CSFlags flags;
 } CompilerState;
 
@@ -828,6 +827,12 @@ BeValue IntFuncs_Negate(BeHeap *_heap, BeValue w)
 	return -w & ~BE_TAG_MASK;
 }
 
+// implement smalltalk-style double dispatch for arithmetic. this is the slow path, and the fastpath handlers are
+// inlined into type-specialized bytecode handlers in the vm, so the dispatch overhead isn't as severe as it might seem
+// at first. TODO: there are a fairly small number of types, so consider whether it wouldn't be feasible and more
+// performant to dispatch on both operands of dyadic functions at once. (i.e. TYPEFUNCS[(a >> 26) | (w >> 29)].Add(a,w)
+// or something like that)
+
 VMFUNC
 BeValue IntFuncs_Add(BeHeap *heap, BeValue a, BeValue w);
 
@@ -1028,7 +1033,45 @@ OpHandler DISPATCH_TABLE[] = {
 	[OP_ADD] = I_ADD_GENERIC,
 };
 
-#undef TEST
+BE_EXPORT
+BeError BeEval(BeHeap *h, ssz n, u8 s[n], BeValue *out)
+{
+	u8 fsbuf[sizeof(FunctionState) + sizeof(Instr) * 512] = {0};
+	FunctionState *fs = (FunctionState *)fsbuf;
+	CompilerState cs = {0};
+	cs.fs = fs;
+	cs.arenanext = cs.arenabase = VirtualAlloc(NULL, BE_COMPILER_ARENA_Z, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	cs.heap = h;
+	BeError err;
+	if ((err = Catch(&cs.exh))) {
+		return err;
+	}
+	cs.n = n; cs.s = s;
+	fs->pc = fs->bcbase; fs->nextreg = 0; fs->nlocals = 0; fs->nextconst = 0; fs->scope = 0;
+	Advance(&cs);
+	ValueDesc v = Expression(&cs, 0);
+	Reg rfinal = ConsumeValue(&cs, v);
+	EmitAD(&cs, OP_HALT, 0, 0);
+	EmitAD(&cs, OP_HALT, 0, 0);  // need two since the load of next_next can go over the actual end of the bytecode
+	BeVMState vm = {0};
+	if ((err = Catch(&vm.exh))) {
+		return err;
+	}
+	BeValue regfile[1024];
+	Instr start = fs->bcbase[0];
+	Instr next = fs->bcbase[1];
+	DISPATCH_TABLE[start & 0xff](
+		// pc, rbase, next, a, d, constpool, vm, heap
+		fs->bcbase + 1, regfile,
+		DISPATCH_TABLE[next & 0xff], (start >> 8) & 0xff, start >> 16,
+		fs->constpool, &vm, cs.heap
+	);
+	VirtualFree(cs.arenabase, 0, MEM_RELEASE);
+	*out = regfile[rfinal];
+	return 0;
+}
+
+#ifndef TEST
 #include "win32/process.h"
 #include "win32/misc.h"
 
@@ -1078,7 +1121,7 @@ void mainCRTStartup(void)
 		}
 	}
 	
-	cs.s = inb; cs.n = read; cs.err = 0;
+	cs.s = inb; cs.n = read;
 	fs->pc = fs->bcbase;/*(Instr *)(fsbuf + sizeof(*fs));*/ fs->nextreg = 0; fs->nlocals = 0; fs->nextconst = 0; fs->scope = 0;
 	PutLine(&stdout, "read ", (u32)read, " bytes: ", $S(cs.n,cs.s));
 
@@ -1143,3 +1186,4 @@ void mainCRTStartup(void)
 	BeDestroyHeap(cs.heap);
 	ExitProcess(0);
 }
+#endif

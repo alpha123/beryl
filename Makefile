@@ -13,11 +13,16 @@ C_FLAGS := -Wall -Wextra -Wconversion -Wno-sign-conversion -Wno-multichar \
   -fmacro-backtrace-limit=1 \
   $(CFLAGS)
 
+LINK_FLAGS := -mwindows -mno-stack-arg-probe -Xlinker --stack=0x200000,0x200000 \
+  -Wl,--gc-sections -fuse-ld=lld $(Wl_FLAGS) -Wl,-subsystem,console
+
+LIBS := -lkernel32
+
 %.o: %.c
 	clang $(C_FLAGS) -g3 -gdwarf-5 -o $@ -c $<
 
+%.dll: %.c
+	clang $(C_FLAGS) $(LINK_FLAGS) -shared -o $@ $< -DTEST $(LIBS) $(LDFLAGS)
+
 %:
-	clang $(C_FLAGS) \
-	      -mwindows -mno-stack-arg-probe -Xlinker --stack=0x200000,0x200000 \
-	      -Wl,--gc-sections -fuse-ld=lld $(Wl_FLAGS) -Wl,-subsystem,console \
-	      -o $@.exe $@.c -lkernel32 $(LDFLAGS)
+	clang $(C_FLAGS) $(LINK_FLAGS) -o $@.exe $@.c $(LIBS) $(LDFLAGS)

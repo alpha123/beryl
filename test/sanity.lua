@@ -1,0 +1,38 @@
+package.path = "../test/?.lua;" .. package.path
+
+local ffi = require "ffi"
+local lc = require "luacheck.core"
+local lu = require "luaunit"
+
+ffi.cdef[[
+void *BeCreateHeap();
+void BeDestroyHeap(void *);
+int BeEval(void *, ssize_t, const uint8_t *, uint32_t *);
+]]
+local beryl = ffi.load "beryl.dll"
+
+TestSanityChecks = {}
+
+local checks = {
+	["x := (x = 1) + (y = x + 1) + x + y"] = 6,
+	["(fun f(x,y) x + y; end)(2,3)"] = 5,
+	--["x := (x = 2) + -x"] = 0,
+	["(fun f(x,y) fun g(a,b) a+b+3; end; g(x,y); end)(2,3)"] = 8,
+	["(fun f(x,y) x+y; end)(x=1, x)"] = 2,
+	--["-1 + -2 + -3 + -4 + -5"] = -15
+}
+
+local heap = beryl.BeCreateHeap()
+local v = ffi.new("uint32_t[1]")
+for s,x in pairs(checks) do
+	TestSanityChecks["test: " .. s] = function ()
+		lu.assertEquals(beryl.BeEval(heap,#s,s,v),0)
+		lu.assertEquals(v[0],x)
+	end
+end
+
+local exitCode = lu.LuaUnit.run()
+
+beryl.BeDestroyHeap(heap)
+
+os.exit(exitCode)
