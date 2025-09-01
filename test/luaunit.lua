@@ -3039,7 +3039,7 @@ end
 
         -- reformat / improve the stack trace
         if prettyFuncName then -- we do have the real method name
-            err.trace = err.trace:gsub("in (%a+) 'methodInstance'", "in %1 '"..prettyFuncName.."'")
+            err.trace = err.trace:gsub("in (%a+) 'methodInstance'", "in %1 '"..string.gsub(prettyFuncName, "%%", "%%%%").."'")
         end
         if STRIP_LUAUNIT_FROM_STACKTRACE then
             err.trace = stripLuaunitTrace2(err.trace, err.msg)

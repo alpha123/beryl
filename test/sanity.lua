@@ -6,7 +6,7 @@ void *BeCreateHeap();
 void BeDestroyHeap(void *);
 int BeEval(void *, ssize_t, const uint8_t *, uint32_t *);
 ]]
-local beryl = ffi.load "../beryl"
+local be = ffi.load "../beryl"
 
 TestSanityChecks = {}
 
@@ -25,19 +25,20 @@ local checks = {
 	["(fun f(g,x): g(x,2))(fun g(x,y):x+y,3)"] = 5,
 	["--(x=2)"] = 2,
 	["---(x=2)"] = -2,
+	["(fun f(g): g(2) + g(3))(fun h(x): x * 2)"] = 10,
 }
 
-local heap = beryl.BeCreateHeap()
+local heap = be.BeCreateHeap()
 local v = ffi.new("uint32_t[1]")
 for s,x in pairs(checks) do
 	TestSanityChecks["test: " .. s] = function ()
-		lu.assertEquals(beryl.BeEval(heap,#s,s,v),0)
+		lu.assertEquals(be.BeEval(heap,#s,s,v),0)
 		lu.assertEquals(v[0],bit.band(x,0x1fffffff))
 	end
 end
 
 local exitCode = lu.LuaUnit.run()
 
-beryl.BeDestroyHeap(heap)
+be.BeDestroyHeap(heap)
 
 os.exit(exitCode)

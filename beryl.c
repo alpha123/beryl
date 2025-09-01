@@ -208,10 +208,13 @@ enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_A_IS_DST, OP_FMT_AK, OP_FMT_ABC,
 
 #define LIST_OPCODES(X) \
 	X(OP_HALT, OP_FMT_000) \
-	X(OP_RET, OP_FMT_A) \
 	X(OP_LOADCONST, OP_FMT_AK) \
+	X(OP_LOADENV, OP_FMT_AK) \
+	X(OP_MAKEFUN, OP_FMT_AK) \
+	X(OP_PUTENV, OP_FMT_ABI) \
 	X(OP_MOVE, OP_FMT_AC) \
 	X(OP_CALL, OP_FMT_ABI) \
+	X(OP_RET, OP_FMT_A) \
 	X(OP_NEG, OP_FMT_AC) \
 	X(OP_ADD, OP_FMT_ABC) \
 	X(OP_SUB, OP_FMT_ABC) \
@@ -265,18 +268,23 @@ typedef struct {
 	Instr *bc;
 	u8 maxreg;
 	u8 nargs;
+	u8 nenv;
 	BeValue constpool[];
+} BeCodeObj;
+
+typedef struct {
+	BeCodeObj *code;
+	BeValue env[];
 } BeFun;
 
 // bc is placed immediately after constpool above, make sure it is aligned
 _Static_assert(sizeof(BeValue) % _Alignof(Instr) == 0);
 
 __attribute__((always_inline))
-BeValue BeFromFun(const BeHeap *heap, const BeFun *fun)
+BeValue BeFromFun(const BeFun *fun)
 {
-	assert((uptr)fun - (uptr)heap <= (u32)-1);
 	assert((uptr)fun % 8 == 0);
-	return ((u32)((uptr)fun - (uptr)heap) >> 3) | BE_TAG_FUN;
+	return ((u32)((uptr)fun & (BE_HEAP_ALIGN-1)) >> 3) | BE_TAG_FUN;
 }
 
 __attribute__((always_inline))
@@ -292,14 +300,18 @@ typedef struct {
 	Reg r;
 } LocalVar;
 
+_Static_assert(ssizeof(LocalVar) % 8 == 0);  // Fill64 used to zero locals/envvals in FunctionState
+
 enum { BE_MAX_CONST = 256, BE_MAX_LOCAL = 256, BE_COMPILER_ARENA_Z = 2*1024*1024 };
 
 typedef struct FunctionState {
 	BeValue constpool[BE_MAX_CONST];
 	LocalVar locals[BE_MAX_LOCAL];
+	LocalVar envvals[BE_MAX_LOCAL];
 	struct FunctionState *parent;
 	Instr *pc;
 	i32 nlocals;
+	i32 nenv;
 	i16 nextconst;
 	i16 scope;
 	i16 nextreg;
@@ -326,6 +338,32 @@ _Noreturn void Raise(CompilerState *cs, BeError err)
 	Throw(&cs->exh, err);
 }
 
+FunctionState *NewFunctionState(CompilerState *cs)
+{
+	if (cs->arenanext + sizeof(FunctionState) > cs->arenabase + BE_COMPILER_ARENA_Z) {
+		Raise(cs, EBCTOOLONG);
+	}
+	FunctionState *fs = (FunctionState *)cs->arenanext;
+	cs->arenanext += sizeof(FunctionState);
+	fs->parent = cs->fs;
+	fs->pc = fs->bcbase;
+	fs->nextreg = 0;
+	fs->nlocals = 0;
+	Fill64(ssizeof(fs->locals), (void *)fs->locals, 0);
+	fs->nenv = 0;
+	Fill64(ssizeof(fs->envvals), (void *)fs->envvals, 0);
+	fs->nextconst = 0;
+	fs->scope = 0;
+	cs->fs = fs;
+	return fs;
+}
+
+void PopFunctionState(CompilerState *cs, FunctionState *fs)
+{
+	cs->fs = fs->parent;
+	cs->arenanext = (u8 *)fs;
+}
+
 i16 PushConstant(CompilerState *cs, BeValue constant)
 {
 	if (cs->fs->nextconst == BE_MAX_CONST) {
@@ -341,7 +379,7 @@ void Emit(CompilerState *cs, Instr ins)
 	if ((uptr)cs->fs->pc >= (uptr)cs->arenabase + BE_COMPILER_ARENA_Z) {
 		Raise(cs, EBCTOOLONG);
 	}
-	++cs->arenanext;
+	cs->arenanext += sizeof(Instr);
 	*cs->fs->pc++ = ins;
 }
 
@@ -398,7 +436,7 @@ i32 LookupLocal(CompilerState *cs, Identifier *ident, i16 scope, LocalVar **out)
 
 // value kinds higher than VRELOCATABLE can have their destination moved, for example to save a MOVE instruction when
 // assigning to a variable we can edit their destination field in-place if the opcode allows (see OP_FMT_A_IS_DST)
-typedef enum { VUNBOUND, VBOUND, VRELOCATABLE, VTEMP, VCONST } ValueKind;
+typedef enum { VUNBOUND, VBOUND, VENVVAL, VRELOCATABLE, VTEMP, VCONST } ValueKind;
 
 typedef struct {
 	ValueKind k;
@@ -431,6 +469,10 @@ Reg ConsumeValue(CompilerState *cs, ValueDesc v)
 		return v.var->r;
 	case VUNBOUND:
 		Raise(cs, EUNDEFINED);
+	case VENVVAL:
+		if (cs->fs->nextreg == 256) Raise(cs, EMAXREG);
+		EmitAD(cs, OP_LOADENV, (Reg)cs->fs->nextreg, v.constidx);
+		return (Reg)cs->fs->nextreg;
 	case VRELOCATABLE:
 		// this is not a value type, only a flag; this will never be hit and exists only to appease clang
 		assert(0);
@@ -525,21 +567,9 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 	if (name.k == VBOUND) {
 		Raise(cs, EREDECL);
 	}
-	if (cs->arenanext + sizeof(FunctionState) > cs->arenabase + BE_COMPILER_ARENA_Z) {
-		Raise(cs, EBCTOOLONG);
-	}
 	CSFlags flags = cs->flags;
 	cs->flags |= CS_IGNORE_NEWLINES;
-	FunctionState *fs = (FunctionState *)cs->arenanext;
-	cs->arenanext += sizeof(FunctionState);
-	fs->parent = cs->fs;
-	fs->pc = fs->bcbase;
-	fs->nextreg = 0;
-	fs->nlocals = 0;
-	Fill64(ssizeof(fs->locals), (void *)fs->locals, 0);
-	fs->nextconst = 0;
-	fs->scope = 0;
-	cs->fs = fs;
+	FunctionState *fs = NewFunctionState(cs);
 	Consume(cs, TLPAREN);
 	u8 nargs = 0;
 	if (cs->t.k == TIDENT) {
@@ -566,20 +596,22 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 	// interpreter pipelining
 	EmitAD(cs, OP_HALT, 0, 0);
 	cs->flags = flags;
-	ssz bcoffset = sizeof(BeFun) + (fs->nextconst - 1) * sizeof(BeValue);
+	ssz bcoffset = sizeof(BeCodeObj) + (fs->nextconst - 1) * sizeof(BeValue);
 	ssz bcsize = (ptrdiff)fs->pc - (ptrdiff)fs->bcbase;
-	BeFun *fun = rpmalloc_heap_alloc(cs->heap, bcoffset + bcsize);
-	fun->z = bcoffset + bcsize;
-	fun->maxreg = fs->maxreg;
-	fun->nargs = nargs;
-	fun->bc = (Instr *)((u8 *)fun + bcoffset);
-	Copy32(bcsize, fun->bc, fs->bcbase);
-	Copy32(fs->nextconst * sizeof(BeValue), fun->constpool, fs->constpool);
-	cs->fs = fs->parent;
-	cs->arenanext = (u8 *)fs;
-	++fun->obj.rc;
-	i16 ki = PushConstant(cs, BeFromFun(cs->heap, fun));
-	EmitAD(cs, OP_LOADCONST, name.var->r, ki);
+	BeCodeObj *code = rpmalloc_heap_alloc(cs->heap, bcoffset + bcsize);
+	code->z = bcoffset + bcsize;
+	code->maxreg = fs->maxreg;
+	code->nargs = nargs;
+	code->nenv = (u8)fs->nenv;
+	code->bc = (Instr *)((u8 *)code + bcoffset);
+	Copy32(bcsize, code->bc, fs->bcbase);
+	Copy32(fs->nextconst * sizeof(BeValue), code->constpool, fs->constpool);
+	PopFunctionState(cs, fs);
+	// TODO: progress currently: need to figure out how to deal with envvals from multiple functions up
+	// FreeFunctionState() above might have to be removed and split; cs->fs reset to fs->parent here before
+	// PushConstant, but the memory freed after we iterate its envvals
+	i16 ki = PushConstant(cs, (uptr)code & (BE_HEAP_ALIGN-1));
+	EmitAD(cs, OP_MAKEFUN, name.var->r, ki);
 	return VBOUND(name.var);
 }
 
@@ -615,6 +647,8 @@ ValueDesc ParseCall(CompilerState *cs, Token *_t, ValueDesc fn)
 	(void)AllocReg(cs);  // base register hi
 	(void)AllocReg(cs);  // constant pool pointer lo
 	(void)AllocReg(cs);  // constant pool pointer hi
+	(void)AllocReg(cs);  // environment pointer lo
+	(void)AllocReg(cs);  // environment pointer hi
 	for (u8 i = 0; i < nargs; ++i) {
 		Relocate(cs, AllocReg(cs), args_r[i], args_k[i], args_pc[i]);
 	}
@@ -958,6 +992,20 @@ struct TypeFuncs TYPEFUNCS[] = {
 // off c in abc instructions, and since we don't know the format of the next instruction we would have to pay this
 // penalty always, which is basically the same as doing a full abc decode always, so we might as well pipeline c also.
 // might still be worth testing.)
+// 
+// TODO consider storing the constant pool/environment pointers in the register file (i.e. passing them as implicit
+// arguments in r0 and r1)
+// 
+// that is, instead of LOADCONST doing ~rbase[a] = constpool[d]~, it would look more like
+// ~rbase[a] = ((BeValue *)(heap + rbase[0]))[d]~
+// 
+// advantages:
+//   - saves having to save/restore these pointers on calls
+//   - frees up registers for use in instructions that don't access them - not currently an issue yet, but when the
+//     interpreter is more complete check the disassembly and run benchmarks
+// 
+// disadvantages:
+//   - requires an extra load when loading constants/envvals
 #if defined(_WIN32)
 // you'd think we could just compile with -mabi=sysv, but apparently the -mabi= option isn't supported on the
 // x86_64-w64-windows-gnu target.
@@ -972,7 +1020,7 @@ struct TypeFuncs TYPEFUNCS[] = {
 // returning (where possible) two 32-bit values packed together as a u64?
 #define INSTR(op) \
 	__attribute__((preserve_none)) \
-	void op(Instr *pc, BeValue *rbase, void *next, u8 a, u16 d, BeValue *constpool, BeVMState *vm, BeHeap *heap)
+	void op(Instr *pc, BeValue *rbase, void *next, u8 a, u16 d, BeValue *constpool, BeVMState *vm, BeHeap *heap, BeValue *env)
 
 #define PROLOGUE_AD \
 	Instr thisi = *pc; \
@@ -987,7 +1035,7 @@ struct TypeFuncs TYPEFUNCS[] = {
 	u8 c = d >> 8;
 
 #define NEXT() \
-	__attribute__((musttail)) return ((OpHandler)next)(pc, rbase, next_next, next_a, next_d, constpool, vm, heap);
+	__attribute__((musttail)) return ((OpHandler)next)(pc, rbase, next_next, next_a, next_d, constpool, vm, heap, env);
 #endif
 
 typedef INSTR((*OpHandler));
@@ -1014,12 +1062,41 @@ INSTR(I_LOADCONST)
 	NEXT()
 }
 
+INSTR(I_LOADENV)
+{
+	PROLOGUE_AD
+	rbase[a] = env[d];
+	NEXT()
+}
+
+INSTR(I_MAKEFUN)
+{
+	PROLOGUE_AD
+	BeCodeObj *code = (BeCodeObj *)((uptr)heap + constpool[d]);
+	BeFun *f = rpmalloc_heap_alloc(heap, sizeof(BeFun) + sizeof(BeValue) * code->nenv);
+	f->code = code;
+	rbase[a] = BeFromFun(f);
+	NEXT()
+}
+
+INSTR(I_PUTENV)
+{
+	PROLOGUE_ABC
+	// don't need a typecheck because this can't be generated by user error; the assert in BeToFun will catch any
+	// compiler bugs
+	BeFun *f = BeToFun(heap, rbase[a]);
+	f->env[c] = rbase[b];
+	NEXT()
+}
+
 INSTR(I_MOVE)
 {
 	PROLOGUE_AD
 	rbase[a] = rbase[d];
 	NEXT()
 }
+
+enum { STACKFRAME_SLOT_N = 8 };
 
 INSTR(I_CALL)
 {
@@ -1028,15 +1105,16 @@ INSTR(I_CALL)
 	BeValue fv = rbase[a];
 	TYPECHECK(fv, BE_TAG_FUN)
 	BeFun *f = BeToFun(heap, fv);
-	if (unlikely(c != f->nargs)) VM_Raise(EARGMISMATCH, vm);
+	if (unlikely(c != f->code->nargs)) VM_Raise(EARGMISMATCH, vm);
 	((void **)(rbase + b))[0] = pc;
 	((void **)(rbase + b))[1] = rbase;
 	((void **)(rbase + b))[2] = constpool;
-	Instr start = f->bc[0];
+	((void **)(rbase + b))[3] = env;
+	Instr start = f->code->bc[0];
 	__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
-		f->bc + 1, rbase + b + 6,
-		DISPATCH_TABLE[f->bc[1] & 0xff], (start >> 8) & 0xff, start >> 16,
-		f->constpool, vm, heap
+		f->code->bc + 1, rbase + b + STACKFRAME_SLOT_N,
+		DISPATCH_TABLE[f->code->bc[1] & 0xff], (start >> 8) & 0xff, start >> 16,
+		f->code->constpool, vm, heap, f->env
 	);
 }
 
@@ -1044,15 +1122,16 @@ INSTR(I_RET)
 {
 	PROLOGUE_AD
 	(void)next_a; (void)next_d; (void)next_next;
-	Instr *up_pc = ((void **)rbase)[-3];
-	BeValue *up_rbase = ((void **)rbase)[-2];
-	BeValue *up_constpool = ((void **)rbase)[-1];
-	rbase[-6] = rbase[a];
+	Instr *up_pc = ((void **)rbase)[-4];
+	BeValue *up_rbase = ((void **)rbase)[-3];
+	BeValue *up_constpool = ((void **)rbase)[-2];
+	BeValue *up_env = ((void **)rbase)[-1];
+	rbase[-STACKFRAME_SLOT_N] = rbase[a];
 	Instr start = up_pc[-1];
 	__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
 		up_pc, up_rbase,
 		DISPATCH_TABLE[up_pc[0] & 0xff], (start >> 8) & 0xff, start >> 16,
-		up_constpool, vm, heap
+		up_constpool, vm, heap, up_env
 	);
 }
 
@@ -1108,6 +1187,9 @@ INSTR(I_DIV_GENERIC)
 OpHandler DISPATCH_TABLE[] = {
 	[OP_HALT] = I_HALT,
 	[OP_LOADCONST] = I_LOADCONST,
+	[OP_LOADENV] = I_LOADENV,
+	[OP_MAKEFUN] = I_MAKEFUN,
+	[OP_PUTENV] = I_PUTENV,
 	[OP_MOVE] = I_MOVE,
 	[OP_CALL] = I_CALL,
 	[OP_RET] = I_RET,
@@ -1121,10 +1203,7 @@ OpHandler DISPATCH_TABLE[] = {
 BE_EXPORT
 BeError BeEval(BeHeap *h, ssz n, const u8 s[n], BeValue *out)
 {
-	u8 fsbuf[sizeof(FunctionState) + sizeof(Instr) * 512] = {0};
-	FunctionState *fs = (FunctionState *)fsbuf;
 	CompilerState cs = {0};
-	cs.fs = fs;
 	cs.arenanext = cs.arenabase = VirtualAlloc(NULL, BE_COMPILER_ARENA_Z, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 	cs.heap = h;
 	BeError err;
@@ -1132,7 +1211,7 @@ BeError BeEval(BeHeap *h, ssz n, const u8 s[n], BeValue *out)
 		return err;
 	}
 	cs.n = n; cs.s = s;
-	fs->pc = fs->bcbase; fs->nextreg = 0; fs->nlocals = 0; fs->nextconst = 0; fs->scope = 0;
+	FunctionState *fs = NewFunctionState(&cs);
 	Advance(&cs);
 	ValueDesc v = Expression(&cs, 0);
 	Reg rfinal = ConsumeValue(&cs, v);
@@ -1149,7 +1228,7 @@ BeError BeEval(BeHeap *h, ssz n, const u8 s[n], BeValue *out)
 		// pc, rbase, next, a, d, constpool, vm, heap
 		fs->bcbase + 1, regfile,
 		DISPATCH_TABLE[next & 0xff], (start >> 8) & 0xff, start >> 16,
-		fs->constpool, &vm, cs.heap
+		fs->constpool, &vm, cs.heap, NULL
 	);
 	VirtualFree(cs.arenabase, 0, MEM_RELEASE);
 	*out = regfile[rfinal];
@@ -1160,18 +1239,24 @@ BeError BeEval(BeHeap *h, ssz n, const u8 s[n], BeValue *out)
 #include "win32/process.h"
 #include "win32/misc.h"
 
-void PrintFun(struct IoBuf *stdout, BeHeap *heap, BeFun *f)
+void PrintFun(struct IoBuf *stdout, BeHeap *heap, BeCodeObj *f)
 {
 	PutLine(stdout, "\nfunction ", (void *)f, ":");
-	BeFun *funcs[8];
+	BeCodeObj *funcs[8];
 	ix funci = 0;
 	Format(stdout, "constants: ");
 	for (ix i = 0; i < ((ptrdiff)f->bc - (ptrdiff)f->constpool) / ssizeof(BeValue); ++i) {
 		BeValue v = f->constpool[i];
 		switch (v & BE_TAG_MASK)
 		{
-		case BE_TAG_INT: Format(stdout, BeToInt(v), " "); break;
-		case BE_TAG_FUN: Format(stdout, "<function ", (void *)(funcs[funci++] = BeToFun(heap, v)), "> "); break;
+		case BE_TAG_INT:
+			// guess at whether this is an int or a function
+			if (v & 0x7) {
+				Format(stdout, BeToInt(v), " ");
+			} else {
+				Format(stdout, "<function ", (void *)(funcs[funci++] = (BeCodeObj *)((uptr)heap + v)), "> ");
+			}
+			break;
 		}
 	}
 	Format(stdout, "\n\n");
@@ -1230,7 +1315,7 @@ void mainCRTStartup(void)
 	}
 	
 	cs.s = inb; cs.n = read;
-	fs->pc = fs->bcbase;/*(Instr *)(fsbuf + sizeof(*fs));*/ fs->nextreg = 0; fs->nlocals = 0; fs->nextconst = 0; fs->scope = 0;
+	fs->pc = fs->bcbase; fs->nextreg = 0; fs->nlocals = 0; fs->nenv = 0; fs->nextconst = 0; fs->scope = 0;
 	PutLine(&stdout, "read ", (u32)read, " bytes: ", $S(cs.n,cs.s));
 
 	Advance(&cs);
@@ -1239,15 +1324,21 @@ void mainCRTStartup(void)
 	EmitAD(&cs, OP_HALT, 0, 0);
 	EmitAD(&cs, OP_HALT, 0, 0);  // need two since the load of next_next can go over the actual end of the bytecode
 
-	BeFun *funcs[256];
+	BeCodeObj *funcs[256];
 	ix funci = 0;
 	Format(&stdout, "constants: ");
 	for (i16 i = 0; i < fs->nextconst; ++i) {
 		BeValue v = fs->constpool[i];
 		switch (v & BE_TAG_MASK)
 		{
-		case BE_TAG_INT: Format(&stdout, BeToInt(v), " "); break;
-		case BE_TAG_FUN: Format(&stdout, "<function ", (void *)(funcs[funci++] = BeToFun(cs.heap, v)), "> "); break;
+		case BE_TAG_INT:
+			// guess at whether this is an int or a function
+			if (v & 0x7) {
+				Format(&stdout, BeToInt(v), " ");
+			} else {
+				Format(&stdout, "<function ", (void *)(funcs[funci++] = (BeCodeObj *)((uptr)cs.heap + v)), "> ");
+			}
+			break;
 		}
 	}
 	Format(&stdout, "\n\n");
@@ -1273,7 +1364,7 @@ void mainCRTStartup(void)
 		// pc, rbase, next, a, d, constpool, vm, heap
 		fs->bcbase + 1, regfile,
 		DISPATCH_TABLE[next & 0xff], (start >> 8) & 0xff, start >> 16,
-		fs->constpool, &vm, cs.heap
+		fs->constpool, &vm, cs.heap, NULL
 	);
 	for (i32 i = 0; i < fs->maxreg; ++i) {
 		PutLine(&stdout, "r", i, " contents: ", regfile[i]);
