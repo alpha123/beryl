@@ -1053,9 +1053,15 @@ struct TypeFuncs TYPEFUNCS[] = {
 // platform-dependent not for correctness but to minimize the amount of register shuffling we have to do when calling
 // from the VM to runtime functions.
 // 
-// at present (llvm 20.1.0) the preserve_nonecc argument passing order goes:
-//   r12 r13 r14 r15 rdi rsi rdx rcx r8 r9 r11 rax  (x86)
-//   x20 x21 x22 x23 x24 x25 x26 x27 x28 x0 x1 x2   (aarch64)
+// the preserve_nonecc argument passing order is not documented and surprisingly hard to ascertain. it appears to depend
+// on the widths of the arguments. for the signature below (void*, void*, void*, u8, u16, void*, void*, void*, void*) at
+// present (as of llvm/clang 21.1.0) the order goes:
+//   r12 r13 r14 rdi rsi r15 rdx rcx r8  (r9  r11)  (x86)
+//   x20 x21 x22 w0  w1  x23 x24 x25 x26 (x27 x28)  (aarch64)
+// 
+// if they were all machine-word-width:
+//   r12 r13 r14 r15 rdi rsi rdx rcx r8  (r9 r11 rax)  (x86)
+//   x20 x21 x22 x23 x24 x25 x26 x27 x28 (x0 x1 x2)    (aarch64)
 // 
 // for reference, sysv:
 //   rdi rsi rdx rcx r8 r9
@@ -1063,6 +1069,10 @@ struct TypeFuncs TYPEFUNCS[] = {
 //   rcx rdx r8 r9
 // and aarch64:
 //   x0 x1 x2 x3 x4 x5 x6 x7
+// 
+// TODO this change in order where it switches to using w0/x0 and w1/x1 for the smaller arguments is somewhat annoying,
+// and for ARM in particular we might want to pass word-width arguments (there are no tricks we can do on ARM with
+// byte-sized reigsters anyway, while we might be able to save some instructions on x86 this way)
 // 
 // preserve_most/preserve_all match the host argument order. thus we want interpreter state that gets passed to runtime
 // functions to start from the argument matching the host cc. also, runtime functions that may trigger a garbage
