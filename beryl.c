@@ -321,6 +321,9 @@ typedef struct FunctionState {
 	BeValue constpool[BE_MAX_CONST];
 	LocalVar locals[BE_MAX_LOCAL];
 	LocalVar *envvals[BE_MAX_LOCAL];
+	// save the old arena pointer in case it wasn't aligned with _Alignof(FunctionState); must to back to the old arena
+	// pointer exactly to resume writing bytecode instructions
+	u8 *allocbase;
 	struct FunctionState *parent;
 	Instr *pc;
 	i32 nlocals;
@@ -355,10 +358,10 @@ _Noreturn void Raise(CompilerState *cs, BeError err)
 	Throw(&cs->exh, err);
 }
 
-FunctionState *NewFunctionState(CompilerState *cs)
+FunctionState *PushFunctionState(CompilerState *cs)
 {
-	// TODO this should be aligned to _Alignof(FunctionState); Instrs are also allocated in here of size 4
-	if (cs->arenanext + sizeof(FunctionState) > cs->arenabase + BE_COMPILER_ARENA_Z) {
+	usz offset = (uintptr_t)cs->arenanext & (_Alignof(FunctionState)-1) ? 4 : 0;
+	if (cs->arenanext + sizeof(FunctionState) + offset > cs->arenabase + BE_COMPILER_ARENA_Z) {
 		Raise(cs, EBCTOOLONG);
 	}
 	// <<< BytecodeAllocation
@@ -367,8 +370,10 @@ FunctionState *NewFunctionState(CompilerState *cs)
 	// allocated in the arena are ~FunctionState~s and instructions belonging to the previous one, and then instructions
 	// are copied into the code object when the function is done parsing. This does mean though that we have to zero
 	// everything carefully.
-	FunctionState *fs = (FunctionState *)cs->arenanext;
-	cs->arenanext += sizeof(FunctionState);
+	FunctionState *fs = (FunctionState *)(cs->arenanext + offset);
+	assert(((uptr)fs & (_Alignof(FunctionState) - 1)) == 0);
+	fs->allocbase = cs->arenanext;
+	cs->arenanext += sizeof(FunctionState) + offset;
 	fs->parent = cs->fs;
 	fs->pc = fs->bcbase;
 	fs->nextreg = 0;
@@ -385,7 +390,7 @@ FunctionState *NewFunctionState(CompilerState *cs)
 void PopFunctionState(CompilerState *cs, FunctionState *fs)
 {
 	cs->fs = fs->parent;
-	cs->arenanext = (u8 *)fs;
+	cs->arenanext = fs->allocbase;
 }
 
 i16 PushConstant(CompilerState *cs, BeValue constant)
@@ -633,7 +638,7 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 	}
 	CSFlags flags = cs->flags;
 	cs->flags |= CS_IGNORE_NEWLINES;
-	FunctionState *fs = NewFunctionState(cs);
+	FunctionState *fs = PushFunctionState(cs);
 	Consume(cs, TLPAREN);
 	u8 nargs = 0;
 	if (cs->t.k == TIDENT) {
@@ -1309,7 +1314,7 @@ BeError BeEval(BeHeap *h, ssz n, const u8 s[n], BeValue *out)
 		return err;
 	}
 	cs.n = n; cs.s = s;
-	FunctionState *fs = NewFunctionState(&cs);
+	FunctionState *fs = PushFunctionState(&cs);
 	Advance(&cs);
 	ValueDesc v = Expression(&cs, 0);
 	Reg rfinal = ConsumeValue(&cs, v);
