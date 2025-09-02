@@ -146,6 +146,19 @@ ssz ReadToken(ssz n, const u8 s[n], Token *t)
 
 typedef u32 BeValue;
 
+// TODO: I'm not sure the thing with forcing the int tag to be zero actually helps much. we still have to shift and
+// unshift for aarithmetic due to negative numbers; all this really saves is having to re-tag the resulting int. and
+// unfortunately, we can't use the scaled addressing mode for tagged pointers because (obviously) the scale gets shifted
+// into the rest and the tag doesn't get removed; at most we could offset the heap to counteract this? which would
+// require merging fun and obj, i think. anyway, you can't have addressing modes like mov dst,[rdx+8*eax] or something,
+// so we can't really easily use it to remove the tag. i think the available solutions are:
+// 
+// 1) make obj or fun 0, use scaled addressing to load that (and have to do a manual shift for the other one, or again
+//    merge them); make int something else and just eat the re-tagging
+// 2) keep int 0, merge obj and fun and offset the heap by the obj tag so that when it's shifted into the higher bits it
+//    adds up to the actual heap base. have to adjust the allocator to be aware of this also. (offset by
+//    sizeof(BeHeapInteral) - BE_TAG_OBJ or something, since we've already backed up by the tag offset)
+
 enum { BE_INT_MAX = (1<<29)-1, BE_TAG_MASK = 0xe0000000, BE_FLOAT_OFFSET = 0x20000000 };
 enum {
         BE_TAG_ATOM = 0xe0000000, BE_TAG_INT = 0x0, BE_TAG_IMMFLOAT1 = 0x40000000, BE_TAG_IMMFLOAT2 = 0x60000000,
@@ -224,7 +237,7 @@ enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_A_IS_DST, OP_FMT_AK, OP_FMT_ABC,
 typedef enum { LIST_OPCODES(ENUMERATE) OP_NUMOPCODE } Opcode;
 
 #define DEF_OPTYPE_TABLE(op, type) [op] = type,
-const u8 OPCODE_FORMATS[] = {
+const u8 OPCODE_FORMAT[] = {
 	LIST_OPCODES(DEF_OPTYPE_TABLE)
 };
 #undef DEF_OPTYPE_TABLE
@@ -247,7 +260,7 @@ void Disassemble(struct IoBuf *iobuf, Instr ins)
 	const char ws[] = "          \t";
 	struct StringFmt opname = OpcodeName(ins & 0xff);
 	struct StringFmt pad = $S(ssizeof(ws) - (opname.n - 2), ws + (opname.n - 2));
-	switch (OPCODE_FORMATS[ins & 0xff])
+	switch (OPCODE_FORMAT[ins & 0xff])
 	{
 	case OP_FMT_000: PutLine(iobuf, opname); break;
 	case OP_FMT_A: PutLine(iobuf, opname, pad, "r",ins >> 8); break;
@@ -300,24 +313,28 @@ typedef struct {
 	Reg r;
 } LocalVar;
 
-_Static_assert(ssizeof(LocalVar) % 8 == 0);  // Fill64 used to zero locals/envvals in FunctionState
+_Static_assert(ssizeof(LocalVar) % 8 == 0);  // Fill64 used to zero locals in FunctionState
 
 enum { BE_MAX_CONST = 256, BE_MAX_LOCAL = 256, BE_COMPILER_ARENA_Z = 2*1024*1024 };
 
 typedef struct FunctionState {
 	BeValue constpool[BE_MAX_CONST];
 	LocalVar locals[BE_MAX_LOCAL];
-	LocalVar envvals[BE_MAX_LOCAL];
+	LocalVar *envvals[BE_MAX_LOCAL];
 	struct FunctionState *parent;
 	Instr *pc;
 	i32 nlocals;
-	i32 nenv;
+	i16 nenv;
 	i16 nextconst;
 	i16 scope;
 	i16 nextreg;
 	Reg maxreg;
 	Instr bcbase[];
 } FunctionState;
+
+// >>> ZombieEnvvalsHack
+_Static_assert(offsetof(FunctionState, envvals) > sizeof(Instr) * BE_MAX_LOCAL);  // don't ask
+_Static_assert(offsetof(FunctionState, nenv) > sizeof(Instr) * BE_MAX_LOCAL);
 
 typedef enum __attribute__((flag_enum)) { CS_IGNORE_NEWLINES = 1 << 0 } CSFlags;
 
@@ -340,19 +357,26 @@ _Noreturn void Raise(CompilerState *cs, BeError err)
 
 FunctionState *NewFunctionState(CompilerState *cs)
 {
+	// TODO this should be aligned to _Alignof(FunctionState); Instrs are also allocated in here of size 4
 	if (cs->arenanext + sizeof(FunctionState) > cs->arenabase + BE_COMPILER_ARENA_Z) {
 		Raise(cs, EBCTOOLONG);
 	}
+	// <<< BytecodeAllocation
+	// We don't allocate space for the bytecode at first since we don't know how long it is. Instructions are allocated
+	// one at a time in ~Emit~. This is fine (except not really, see the ZombieEnvvalsHack) since the only things
+	// allocated in the arena are ~FunctionState~s and instructions belonging to the previous one, and then instructions
+	// are copied into the code object when the function is done parsing. This does mean though that we have to zero
+	// everything carefully.
 	FunctionState *fs = (FunctionState *)cs->arenanext;
 	cs->arenanext += sizeof(FunctionState);
 	fs->parent = cs->fs;
 	fs->pc = fs->bcbase;
 	fs->nextreg = 0;
 	fs->nlocals = 0;
+	// <<< zero locals in FunctionState
 	Fill64(ssizeof(fs->locals), (void *)fs->locals, 0);
-	fs->nenv = 0;
-	Fill64(ssizeof(fs->envvals), (void *)fs->envvals, 0);
-	fs->nextconst = 0;
+	fs->nenv = 0;  // don't need to zero envvals since we write each one up to nenv
+	fs->nextconst = 0;  // similarly with constants
 	fs->scope = 0;
 	cs->fs = fs;
 	return fs;
@@ -379,17 +403,26 @@ void Emit(CompilerState *cs, Instr ins)
 	if ((uptr)cs->fs->pc >= (uptr)cs->arenabase + BE_COMPILER_ARENA_Z) {
 		Raise(cs, EBCTOOLONG);
 	}
+	// >>> BytecodeAllocation
 	cs->arenanext += sizeof(Instr);
 	*cs->fs->pc++ = ins;
 }
 
 void EmitAD(CompilerState *cs, Opcode op, Reg a, u16 d)
 {
+	i32 fmt = OPCODE_FORMAT[op];
+	assert(
+		(fmt == OP_FMT_000 && a == 0 && d == 0) ||
+		(fmt == OP_FMT_A && d == 0) ||
+		fmt == OP_FMT_AK || fmt == OP_FMT_AC
+	);
 	Emit(cs, (d << 16) | (a << 8) | op);
 }
 
 void EmitABC(CompilerState *cs, Opcode op, Reg a, Reg b, Reg c)
 {
+	i32 fmt = OPCODE_FORMAT[op];
+	assert(fmt == OP_FMT_ABI || fmt == OP_FMT_ABC);
 	Emit(cs, (c << 24) | (b << 16) | (a << 8) | op);
 }
 
@@ -398,6 +431,13 @@ Reg AllocReg(CompilerState *cs)
 	if (cs->fs->nextreg == 256) Raise(cs, EMAXREG);
 	if (cs->fs->nextreg > cs->fs->maxreg) ++cs->fs->maxreg;
 	return (Reg)cs->fs->nextreg++;
+}
+
+Reg GetTempReg(CompilerState *cs)
+{
+	if (cs->fs->nextreg == 256) Raise(cs, EMAXREG);
+	if (cs->fs->nextreg > cs->fs->maxreg) ++cs->fs->maxreg;
+	return (Reg)cs->fs->nextreg;
 }
 
 void FreeReg(CompilerState *cs, Reg r)
@@ -413,15 +453,15 @@ void FreeRegsTo(CompilerState *cs, Reg r)
 	cs->fs->nextreg = r;
 }
 
-i32 LookupLocal(CompilerState *cs, Identifier *ident, i16 scope, LocalVar **out)
+i32 LookupLocal(CompilerState *cs, FunctionState *fs, Identifier *ident, i16 scope, LocalVar **out)
 {
 	i32 i = ident->hash;
 	i32 step = (ident->hash >> 24) | 1;
 	while (1) {
 		i = (i + step) & BE_MAX_LOCAL-1;
-		LocalVar *var = &cs->fs->locals[i];
+		LocalVar *var = &fs->locals[i];
 		if (var->ident.n == 0) {
-			if (cs->fs->nlocals == BE_MAX_LOCAL) {  // FIXME this seems wrong
+			if (fs->nlocals == BE_MAX_LOCAL) {  // FIXME this seems wrong
 				Raise(cs, ETOOMANYLOCALS);
 			}
 			*out = var;
@@ -441,11 +481,11 @@ typedef enum { VUNBOUND, VBOUND, VENVVAL, VRELOCATABLE, VTEMP, VCONST } ValueKin
 typedef struct {
 	ValueKind k;
 	union {
-		Reg r;
 		struct {
-			i32 suggestedreg;
-			i16 constidx;
+			Reg r;
+			i16 envidx;
 		};
+		i16 constidx;
 		LocalVar *var;
 	};
 } ValueDesc;
@@ -453,6 +493,7 @@ typedef struct {
 #define VTEMP(r_) ((ValueDesc){.k = VTEMP, .r = (r_)})
 #define VCONST(ki) ((ValueDesc){.k = VCONST, .constidx = (ki)})
 #define VBOUND(var_) ((ValueDesc){.k = VBOUND, .var = (var_)})
+#define VENVVAL(r_,vi) ((ValueDesc){.k = VENVVAL, .r = (r_), .envidx = (vi)})
 
 Reg ConsumeValue(CompilerState *cs, ValueDesc v)
 {
@@ -461,18 +502,19 @@ Reg ConsumeValue(CompilerState *cs, ValueDesc v)
 	case VTEMP:
 		FreeReg(cs, v.r);
 		return v.r;
-	case VCONST:
-		if (cs->fs->nextreg == 256) Raise(cs, EMAXREG);
-		EmitAD(cs, OP_LOADCONST, (Reg)cs->fs->nextreg, v.constidx);
-		return (Reg)cs->fs->nextreg;
+	case VCONST: {
+		Reg r = GetTempReg(cs);
+		EmitAD(cs, OP_LOADCONST, r, v.constidx);
+		return r;
+	}
 	case VBOUND:
 		return v.var->r;
 	case VUNBOUND:
 		Raise(cs, EUNDEFINED);
 	case VENVVAL:
-		if (cs->fs->nextreg == 256) Raise(cs, EMAXREG);
-		EmitAD(cs, OP_LOADENV, (Reg)cs->fs->nextreg, v.constidx);
-		return (Reg)cs->fs->nextreg;
+		EmitAD(cs, OP_LOADENV, v.r, v.envidx);
+		FreeReg(cs, v.r);
+		return v.r;
 	case VRELOCATABLE:
 		// this is not a value type, only a flag; this will never be hit and exists only to appease clang
 		assert(0);
@@ -482,7 +524,7 @@ Reg ConsumeValue(CompilerState *cs, ValueDesc v)
 
 void Relocate(CompilerState *cs, Reg dst, Reg src, ValueKind srck, Instr *ins)
 {
-	if (srck > VRELOCATABLE && OPCODE_FORMATS[*ins & 0xff] > OP_FMT_A_IS_DST) {
+	if (srck > VRELOCATABLE && OPCODE_FORMAT[*ins & 0xff] > OP_FMT_A_IS_DST) {
 		*ins = (*ins & ~0x0000ff00) | ((u32)dst << 8);
 	} else {
 		EmitAD(cs, OP_MOVE, dst, src);
@@ -524,9 +566,31 @@ ValueDesc ParseInt(CompilerState *cs, Token *t)
 ValueDesc ParseIdent(CompilerState *cs, Token *t)
 {
 	LocalVar *var;
-	for (i16 scope = cs->fs->scope; scope >= 0; --scope) {
-		if (LookupLocal(cs, &t->ident, scope, &var)) {
+	FunctionState *fs = cs->fs;
+	for (i16 scope = fs->scope; scope >= 0; --scope) {
+		if (LookupLocal(cs, fs, &t->ident, scope, &var)) {
 			return VBOUND(var);
+		}
+	}
+	while ((fs = fs->parent)) {
+		// can't overwrite ~var~ because we need the version belonging to this fs below if nothing is found
+		LocalVar *var2;
+		for (i16 scope = fs->scope; scope >= 0; --scope) {
+			if (LookupLocal(cs, fs, &t->ident, scope, &var2)) {
+				for (i16 i = 0; i < cs->fs->nenv; ++i) {
+					if (cs->fs->envvals[i] == var2) {
+						Reg r = AllocReg(cs);
+						return VENVVAL(r,i);
+					}
+				}
+				if (cs->fs->nenv == 256) {
+					Raise(cs, ETOOMANYLOCALS);
+				}
+				i16 vi = cs->fs->nenv++;
+				cs->fs->envvals[vi] = var2;
+				Reg r = AllocReg(cs);
+				return VENVVAL(r,vi);
+			}
 		}
 	}
 	Reg r = AllocReg(cs);
@@ -606,12 +670,44 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 	code->bc = (Instr *)((u8 *)code + bcoffset);
 	Copy32(bcsize, code->bc, fs->bcbase);
 	Copy32(fs->nextconst * sizeof(BeValue), code->constpool, fs->constpool);
+
+	// <<< ZombieEnvvalsHack
+	// This is kind of horrible, and it's fair to say that it only works by accident. It's sort of a calculated mistake.
+	// You see, the issue is, as described in BytecodeAllocation the bytecode is allocated sequentially after the
+	// ~FunctionState~ as required. But nested ~FunctionState~s are also allocated after the last ~FunctionState~ (or
+	// really, after the bytecode belonging to the last ~FunctionState~). Normally, this isn't an issue since only one
+	// ~FunctionState~ is active at a given time, and once we enter one we don't append to the previous
+	// ~FunctionState~'s bytecode until we're done with the nested one. Unfortunately, in the case of filling a new
+	// function's environment pointer, we need both to be active at the same time: we need to append OP_PUTENVs to the
+	// containing function, and we need to keep the nested function's ~envvals~ alive so we know what to generate.
+	// 
+	// So what does one do here? Well, unfortunately we just free the nested function and then access its ~envvals~
+	// after death. This turns out to be okay (practically, if not morally) because there's at least 4*256 bytes of
+	// space before the ~envvals~ member of the ~FunctionState~ struct for its constant pool + locals, an ~Instr~ is 4
+	// bytes, and we can't generate more than 256 OP_PUTENVs (that's the maximum number of ~envvals~). So we can just
+	// overwrite ~fs~'s constant pool with the new instructions but continue to use its zombie ~envvals~ since we know
+	// they won't be overwritten. ~nenv~ is sufficiently far away, too.
+	// 
+	// I'm not particularly proud of this.
 	PopFunctionState(cs, fs);
-	// TODO: progress currently: need to figure out how to deal with envvals from multiple functions up
-	// FreeFunctionState() above might have to be removed and split; cs->fs reset to fs->parent here before
-	// PushConstant, but the memory freed after we iterate its envvals
 	i16 ki = PushConstant(cs, (uptr)code & (BE_HEAP_ALIGN-1));
 	EmitAD(cs, OP_MAKEFUN, name.var->r, ki);
+	for (i16 i = 0; i < fs->nenv; ++i) {
+		LocalVar *envval = fs->envvals[i];  // He's dead, Jim!
+		// is it our local or do we have to go up further?
+		if ((uptr)envval >= (uptr)cs->fs->locals && (uptr)envval < (uptr)cs->fs->locals + sizeof(cs->fs->locals)) {
+			EmitABC(cs, OP_PUTENV, name.var->r, envval->r, (u8)i);
+		} else {
+			if (cs->fs->nenv == 256) {
+				Raise(cs, ETOOMANYLOCALS);
+			}
+			i16 vi = cs->fs->nenv++;
+			cs->fs->envvals[vi] = envval;
+			Reg tmp = GetTempReg(cs);
+			EmitAD(cs, OP_LOADENV, tmp, vi);
+			EmitABC(cs, OP_PUTENV, name.var->r, tmp, (u8)i);
+		}
+	}
 	return VBOUND(name.var);
 }
 
@@ -708,7 +804,7 @@ ValueDesc ParseAssignment(CompilerState *cs, Token *_t, ValueDesc lhs)
 	if (lhs.k == VUNBOUND) {
 		LocalVar *var;
 		for (i16 scope = cs->fs->scope; scope >= 0; --scope) {
-			if (LookupLocal(cs, &lhs.var->ident, scope, &var)) {
+			if (LookupLocal(cs, cs->fs, &lhs.var->ident, scope, &var)) {
 				lhs = VBOUND(var);
 				break;
 			}
@@ -871,9 +967,11 @@ BeValue IntFuncs_Negate(BeHeap *_heap, BeValue w)
 
 // implement smalltalk-style double dispatch for arithmetic. this is the slow path, and the fastpath handlers are
 // inlined into type-specialized bytecode handlers in the vm, so the dispatch overhead isn't as severe as it might seem
-// at first. TODO: there are a fairly small number of types, so consider whether it wouldn't be feasible and more
-// performant to dispatch on both operands of dyadic functions at once. (i.e. TYPEFUNCS[(a >> 26) | (w >> 29)].Add(a,w)
-// or something like that)
+// at first.
+
+// TODO: there are a fairly small number of types, so consider whether it wouldn't be feasible and more performant to
+// dispatch on both operands of dyadic functions at once.
+// (i.e. TYPEFUNCS[((a & BE_TAG_MASK) >> 26) | (w >> 29)].Add(a,w) or something like that)
 
 VMFUNC
 BeValue IntFuncs_Add(BeHeap *heap, BeValue a, BeValue w)

@@ -26,6 +26,8 @@ local checks = {
 	["--(x=2)"] = 2,
 	["---(x=2)"] = -2,
 	["(fun f(g): g(2) + g(3))(fun h(x): x * 2)"] = 10,
+	["(fun f(x) fun g(y): x+y; end)(2)(3)"] = 5,
+	["(fun f(x): fun g(y): fun h(z): fun i(w): x*y+z*w)(2)(3)(4)(5)"] = 26,
 }
 
 local heap = be.BeCreateHeap()
