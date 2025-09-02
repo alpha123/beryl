@@ -379,7 +379,7 @@ FunctionState *PushFunctionState(CompilerState *cs)
 	fs->nextreg = 0;
 	fs->nlocals = 0;
 	// <<< zero locals in FunctionState
-	Fill64(ssizeof(fs->locals), (void *)fs->locals, 0);
+	Fill64(ssizeof(fs->locals), (u64 *)fs->locals, 0);
 	fs->nenv = 0;  // don't need to zero envvals since we write each one up to nenv
 	fs->nextconst = 0;  // similarly with constants
 	fs->scope = 0;
@@ -1203,13 +1203,13 @@ enum { STACKFRAME_SLOT_N = 8 };
 
 INSTR(I_CALL)
 {
-	PROLOGUE_ABC
-	(void)next_a; (void)next_d; (void)next_next;
+	u8 b = d & 0xff;
+	u8 c = d >> 8;
 	BeValue fv = rbase[a];
 	TYPECHECK(fv, BE_TAG_FUN)
 	BeFun *f = BeToFun(heap, fv);
 	if (unlikely(c != f->code->nargs)) VM_Raise(EARGMISMATCH, vm);
-	((void **)(rbase + b))[0] = pc;
+	((void **)(rbase + b))[0] = pc+1;
 	((void **)(rbase + b))[1] = rbase;
 	((void **)(rbase + b))[2] = constpool;
 	((void **)(rbase + b))[3] = env;
@@ -1223,8 +1223,6 @@ INSTR(I_CALL)
 
 INSTR(I_RET)
 {
-	PROLOGUE_AD
-	(void)next_a; (void)next_d; (void)next_next;
 	Instr *up_pc = ((void **)rbase)[-4];
 	BeValue *up_rbase = ((void **)rbase)[-3];
 	BeValue *up_constpool = ((void **)rbase)[-2];
