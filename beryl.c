@@ -10,7 +10,7 @@ typedef enum {
 	EOK,
 	EMEM,
 	EBADTOKEN, EPARSEERROR,
-	EBCTOOLONG, EMAXREG, ETOOMANYLOCALS, ETOOMANYCONST, EARGLIMITEXCEEDED, EUNDEFINED, EREDECL,
+	EBCTOOLONG, EMAXREG, ETOOMANYLOCALS, ETOOMANYCONST, EARGLIMITEXCEEDED, EUNDEFINED, EREDECL, ETOOFAR,
 	ETYPERR, EARGMISMATCH
 } BeError;
 
@@ -18,7 +18,7 @@ typedef enum {
 	X(TEOF) \
 	X(TINVALID) X(TNL) \
 	X(TINT) X(TATOM) X(TIDENT) \
-	X(TDO) X(TEND) X(TFUN) X(TIF) X(TTHEN) X(TWHILE) \
+	X(TDO) X(TEND) X(TFUN) X(TIF) X(TTHEN) X(TELSE) X(TELSEIF) X(TWHILE) \
 	X(TCOMMA) X(TCOLON) X(TSEMI) X(TLPAREN) X(TRPAREN) \
 	X(TPLUS) X(TMINUS) X(TSTAR) X(TPERCENT) X(TEQ) X(TASSIGN) X(TEQEQ)
 
@@ -125,10 +125,14 @@ ssz ReadToken(ssz n, const u8 s[n], Token *t)
 			break;
 		case 4:
 			if (*(u32 *)(s+start) == 'neht') t->k = TTHEN;
+			else if (*(u32 *)(s+start) == 'esle') t->k = TELSE;
 			break;
 		case 5:
 			// verified there are no collisions with this hash and any 5th valid identifier character
 			if (h == 191284826 && *(u32 *)(s+start) == 'lihw') t->k = TWHILE;
+			break;
+		case 6:
+			if (*(u32 *)(s+start) == 'esle' && *(u16 *)(s+start+4) == 'fi') t->k = TELSEIF;
 			break;
 		}
 		return i;
@@ -217,7 +221,7 @@ struct TypeFuncs TYPEFUNCS[];
 
 // OP_FMT_A_IS_DST is not a format, but for formats numerically higher than that the ~A~ field represents a destination
 // register
-enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_A_IS_DST, OP_FMT_AK, OP_FMT_ABC, OP_FMT_AC };
+enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_AJ, OP_FMT_A_IS_DST, OP_FMT_AK, OP_FMT_ABC, OP_FMT_AC };
 
 #define LIST_OPCODES(X) \
 	X(OP_HALT, OP_FMT_000) \
@@ -228,6 +232,8 @@ enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_A_IS_DST, OP_FMT_AK, OP_FMT_ABC,
 	X(OP_MOVE, OP_FMT_AC) \
 	X(OP_CALL, OP_FMT_ABI) \
 	X(OP_RET, OP_FMT_A) \
+	X(OP_JUMP, OP_FMT_AJ) \
+	X(OP_JUMPFALSE, OP_FMT_AJ) \
 	X(OP_NEG, OP_FMT_AC) \
 	X(OP_ADD, OP_FMT_ABC) \
 	X(OP_SUB, OP_FMT_ABC) \
@@ -266,6 +272,7 @@ void Disassemble(struct IoBuf *iobuf, Instr ins)
 	case OP_FMT_A: PutLine(iobuf, opname, pad, "r",ins >> 8); break;
 	case OP_FMT_AK: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\t\tk",ins >> 16); break;
 	case OP_FMT_AC: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\t\tr",ins >> 16); break;
+	case OP_FMT_AJ: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\t\t",(i16)(ins >> 16)); break;
 	case OP_FMT_ABC: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\tr",(ins >> 16) & 0xff, "\tr",ins >> 24); break;
 	case OP_FMT_ABI: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\tr",(ins >> 16) & 0xff, "\t#",ins >> 24); break;
 	}
@@ -419,7 +426,7 @@ void EmitAD(CompilerState *cs, Opcode op, Reg a, u16 d)
 	assert(
 		(fmt == OP_FMT_000 && a == 0 && d == 0) ||
 		(fmt == OP_FMT_A && d == 0) ||
-		fmt == OP_FMT_AK || fmt == OP_FMT_AC
+		fmt == OP_FMT_AK || fmt == OP_FMT_AC || fmt == OP_FMT_AJ
 	);
 	Emit(cs, (d << 16) | (a << 8) | op);
 }
@@ -481,7 +488,7 @@ i32 LookupLocal(CompilerState *cs, FunctionState *fs, Identifier *ident, i16 sco
 
 // value kinds higher than VRELOCATABLE can have their destination moved, for example to save a MOVE instruction when
 // assigning to a variable we can edit their destination field in-place if the opcode allows (see OP_FMT_A_IS_DST)
-typedef enum { VUNBOUND, VBOUND, VENVVAL, VRELOCATABLE, VTEMP, VCONST } ValueKind;
+typedef enum { VUNBOUND, VBOUND, VENVVAL, VFIXED, VRELOCATABLE, VTEMP, VCONST } ValueKind;
 
 typedef struct {
 	ValueKind k;
@@ -504,6 +511,7 @@ Reg ConsumeValue(CompilerState *cs, ValueDesc v)
 {
 	switch (v.k)
 	{
+	case VFIXED:  // fallthrough
 	case VTEMP:
 		FreeReg(cs, v.r);
 		return v.r;
@@ -605,7 +613,7 @@ ValueDesc ParseIdent(CompilerState *cs, Token *t)
 	return (ValueDesc){.k = VUNBOUND, .var = var};
 }
 
-ValueDesc ParseBlock(CompilerState *cs)
+ValueDesc ParseBlock(CompilerState *cs, TokenType end)
 {
 	CSFlags flags = cs->flags;
 	cs->flags &= ~CS_IGNORE_NEWLINES;
@@ -615,14 +623,14 @@ ValueDesc ParseBlock(CompilerState *cs)
 		ValueDesc v = Expression(cs, 0);
 		r = ConsumeValue(cs, v);
 	} else {
-		if (cs->t.k == TEND) Raise(cs, EPARSEERROR);
-		while (cs->t.k != TEND) {
+		if (cs->t.k == end) Raise(cs, EPARSEERROR);
+		while (cs->t.k != end) {
 			ValueDesc v = Expression(cs, 0);
 			r = ConsumeValue(cs, v);
 			if (cs->t.k == TNL) Advance(cs);
 			else Consume(cs, TSEMI);
 		}
-		Advance(cs);  // TEND
+		Advance(cs);  // ~end~
 	}
 	cs->flags = flags;
 	return VTEMP(r);
@@ -658,7 +666,7 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 		} while (cs->t.k == TCOMMA && (Advance(cs),1));  // TODO cant have newlines between arguments… whatever for now
 	}
 	Consume(cs, TRPAREN);
-	ValueDesc ret = ParseBlock(cs);
+	ValueDesc ret = ParseBlock(cs, TEND);
 	assert(ret.k == VTEMP);
 	EmitAD(cs, OP_RET, ret.r, 0);
 	// insert an extra instruction since the load of next_next can read over the end of the actual bytecode due to
@@ -759,6 +767,33 @@ ValueDesc ParseCall(CompilerState *cs, Token *_t, ValueDesc fn)
 	return VTEMP(base);  // return value goes in the register where we saved the program counter
 }
 
+ValueDesc ParseIf(CompilerState *cs, Token *_t)
+{
+	ValueDesc cond = Expression(cs, 0);
+	Reg condr = ConsumeValue(cs, cond);
+	Consume(cs, TTHEN);
+	EmitAD(cs, OP_JUMPFALSE, condr, 0);
+	Reg resr = AllocReg(cs);
+	Instr *patchcond = &cs->fs->pc[-1];
+	ValueDesc iftrue = ParseBlock(cs, TELSE);
+	Reg truer = ConsumeValue(cs, iftrue);
+	EmitAD(cs, OP_MOVE, resr, truer);
+	EmitAD(cs, OP_JUMP, 0, 0);
+	Instr *patchtrue = &cs->fs->pc[-1];
+	if ((ptrdiff)cs->fs->pc - (ptrdiff)patchcond > INT16_MAX) {
+		Raise(cs, ETOOFAR);
+	}
+	*patchcond |= (((ptrdiff)cs->fs->pc - (ptrdiff)patchcond) << 16);
+	ValueDesc iffalse = ParseBlock(cs, TEND);
+	Reg falser = ConsumeValue(cs, iffalse);
+	EmitAD(cs, OP_MOVE, resr, falser);
+	if ((ptrdiff)cs->fs->pc - (ptrdiff)patchtrue > INT16_MAX) {
+		Raise(cs, ETOOFAR);
+	}
+	*patchtrue |= (((ptrdiff)cs->fs->pc - (ptrdiff)patchtrue) << 16);
+	return (ValueDesc){.k = VFIXED, .r = resr};
+}
+
 ValueDesc ParseNewLine(CompilerState *cs, Token *_t)
 {
 	ValueDesc v = Expression(cs, 0);
@@ -842,6 +877,7 @@ struct {
 	[TINT] = {.lbp = 0, .nud = ParseInt, .led = RaiseLedError},
 	[TIDENT] = {.lbp = 0, .nud = ParseIdent, .led = RaiseLedError},
 	[TFUN] = {.lbp = 0, .nud = ParseFun, .led = RaiseLedError},
+	[TIF] = {.lbp = 0, .nud = ParseIf, .led = RaiseLedError},
 	[TLPAREN] = {.lbp = MONADIC_BP + 10, .nud = ParseParens, .led = ParseCall},
 	[TRPAREN] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
 	[TEQ] = {.lbp = 10, .nud = RaiseNudError, .led = ParseVarDecl},
@@ -1244,6 +1280,29 @@ INSTR(I_RET)
 		DISPATCH_TABLE[up_pc[0] & 0xff], (start >> 8) & 0xff, start >> 16,
 		up_constpool, vm, heap, up_env
 	);
+}
+
+INSTR(I_JUMP)
+{
+	Instr *target = &pc[(i16)d];
+	Instr start = *target;
+	__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
+		target + 1, rbase, DISPATCH_TABLE[target[1] & 0xff], (start >> 8) & 0xff, start >> 16, constpool, vm, heap, env
+	);
+}
+
+INSTR(I_JUMPFALSE)
+{
+	PROLOGUE_AD
+	if (rbase[a]) {
+		NEXT()
+	} else {
+		Instr *target = &pc[(i16)d];
+		Instr start = *target;
+		__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
+			target + 1, rbase, DISPATCH_TABLE[target[1] & 0xff], (start >> 8) & 0xff, start >> 16, constpool, vm, heap, env
+		);
+	}
 }
 
 INSTR(I_NEG_GENERIC)

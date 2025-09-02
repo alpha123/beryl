@@ -23,7 +23,7 @@ void Collides(struct IoBuf *out, ssz n, const char s[n])
 	u8 identcontinue[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
 	if (n == 2) {
 		u32 h = Hash(n, s);
-		DO(ssizeof(is)-1,DOj(ssizeof(ic)-1,if(((5381*33^is[i])*33^ic[j])==h)PutLine(out,"col: ",$S(1,&is[i]),$S(1,&ic[j]))))
+		DO(ssizeof(is)-1,DOj(ssizeof(ic)-1,if(((5381*33^is[i])*33^ic[j])==h)PutLine(out,"collides: ",$S(1,&is[i]),$S(1,&ic[j]))))
 	} else if (n == 3) {
 		u32 h = Hash(2, s);
 		u32 hfull = h * 33 ^ s[2];
@@ -32,6 +32,10 @@ void Collides(struct IoBuf *out, ssz n, const char s[n])
 		u32 h = Hash(4, s);
 		u32 hfull = h * 33 ^ s[4];
 		DO(ssizeof(ic)-1,u8 c=ic[i];if((h*33^c)==hfull)PutLine(out, "collides: ", $S(4,s), $S(1,&c)))
+	} else if (n == 6) {
+		u32 h = Hash(4, s);
+		u32 hfull = (h * 33 ^ s[4]) * 33 ^ s[5];
+		DO(ssizeof(ic)-1,DOj(ssizeof(ic)-1,u8 c=ic[i],cj=ic[j];if(((h*33^c)*33^cj)==hfull)PutLine(out, "collides: ", $S(4,s), $S(1,&c),$S(1,&cj))))
 	}
 }
 
@@ -41,7 +45,7 @@ void mainCRTStartup(void)
 	struct IoBuf stdout = {.cap = ssizeof(buf), .b = buf, .h = GetStdHandle((DWORD)-11), .n = 0, .err = 0};
 
 	const char *kw[] = {
-		"do", "end", "fun", "if", "then", "while"
+		"do", "end", "fun", "if", "then", "else", "elseif", "while"
 	};
 
 	DO(countof(kw), ssz n = strlen(kw[i]); PutLine(&stdout, $S(n, kw[i]), " => ", Hash(n, kw[i])); Collides(&stdout, n, kw[i]))
