@@ -776,21 +776,22 @@ ValueDesc ParseIf(CompilerState *cs, Token *_t)
 	Reg resr = AllocReg(cs);
 	Instr *patchcond = &cs->fs->pc[-1];
 	ValueDesc iftrue = ParseBlock(cs, TELSE);
+	Consume(cs, TELSE);
 	Reg truer = ConsumeValue(cs, iftrue);
-	EmitAD(cs, OP_MOVE, resr, truer);
+	Relocate(cs, resr, truer, iftrue.k, &cs->fs->pc[-1]);
 	EmitAD(cs, OP_JUMP, 0, 0);
 	Instr *patchtrue = &cs->fs->pc[-1];
 	if ((ptrdiff)cs->fs->pc - (ptrdiff)patchcond > INT16_MAX) {
 		Raise(cs, ETOOFAR);
 	}
-	*patchcond |= (((ptrdiff)cs->fs->pc - (ptrdiff)patchcond) << 16);
+	*patchcond |= ((((ptrdiff)cs->fs->pc - (ptrdiff)patchcond) / ssizeof(Instr) - 1) << 16);
 	ValueDesc iffalse = ParseBlock(cs, TEND);
 	Reg falser = ConsumeValue(cs, iffalse);
-	EmitAD(cs, OP_MOVE, resr, falser);
+	Relocate(cs, resr, falser, iffalse.k, &cs->fs->pc[-1]);
 	if ((ptrdiff)cs->fs->pc - (ptrdiff)patchtrue > INT16_MAX) {
 		Raise(cs, ETOOFAR);
 	}
-	*patchtrue |= (((ptrdiff)cs->fs->pc - (ptrdiff)patchtrue) << 16);
+	*patchtrue |= ((((ptrdiff)cs->fs->pc - (ptrdiff)patchtrue) / ssizeof(Instr) - 1) << 16);
 	return (ValueDesc){.k = VFIXED, .r = resr};
 }
 
@@ -1293,8 +1294,8 @@ INSTR(I_JUMP)
 
 INSTR(I_JUMPFALSE)
 {
-	PROLOGUE_AD
 	if (rbase[a]) {
+		PROLOGUE_AD
 		NEXT()
 	} else {
 		Instr *target = &pc[(i16)d];
@@ -1363,6 +1364,8 @@ OpHandler DISPATCH_TABLE[] = {
 	[OP_MOVE] = I_MOVE,
 	[OP_CALL] = I_CALL,
 	[OP_RET] = I_RET,
+	[OP_JUMP] = I_JUMP,
+	[OP_JUMPFALSE] = I_JUMPFALSE,
 	[OP_NEG] = I_NEG_GENERIC,
 	[OP_ADD] = I_ADD_GENERIC,
 	[OP_SUB] = I_SUB_GENERIC,
@@ -1421,7 +1424,8 @@ void PrintFun(struct IoBuf *stdout, BeHeap *heap, BeCodeObj *f)
 		{
 		case BE_TAG_INT:
 			// guess at whether this is an int or a function
-			if (v & 0x7) {
+			if (1) {
+			//if (v & 0x7) {
 				Format(stdout, BeToInt(v), " ");
 			} else {
 				Format(stdout, "<function ", (void *)(funcs[funci++] = (BeCodeObj *)((uptr)heap + v)), "> ");
@@ -1503,7 +1507,8 @@ void mainCRTStartup(void)
 		{
 		case BE_TAG_INT:
 			// guess at whether this is an int or a function
-			if (v & 0x7) {
+			if (1) {
+			//if (v & 0x7) {
 				Format(&stdout, BeToInt(v), " ");
 			} else {
 				Format(&stdout, "<function ", (void *)(funcs[funci++] = (BeCodeObj *)((uptr)cs.heap + v)), "> ");
