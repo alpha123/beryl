@@ -6,9 +6,9 @@ ifeq ($(RELEASE), true)
 	Wl_FLAGS :=
 endif
 
-C_FLAGS := -Wall -Wextra -Wconversion -Wno-sign-conversion -Wno-multichar \
+C_FLAGS := -Wall -Wextra -Wconversion -Wno-sign-conversion -Wno-multichar -Wno-microsoft-anon-tag \
   $(O_FLAGS) -march=native -nostdlib -fno-builtin \
-  -fno-strict-aliasing -fstrict-flex-arrays=3 -fblocks \
+  -fno-strict-aliasing -fstrict-flex-arrays=3 -fblocks -fms-extensions \
   -fno-asynchronous-unwind-tables -fno-omit-frame-pointer \
   -fmacro-backtrace-limit=1 \
   $(CFLAGS)

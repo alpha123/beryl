@@ -278,12 +278,15 @@ void Disassemble(struct IoBuf *iobuf, Instr ins)
 	}
 }
 
+typedef enum { BE_OBJ_CODE } BeObjType;
+
 typedef struct {
-	u64 rc;
+	i32 rc;
+	i32 what;
 } BeObj;
 
 typedef struct {
-	BeObj obj;
+	BeObj;
 	ssz z;
 	Instr *bc;
 	u8 maxreg;
@@ -291,6 +294,20 @@ typedef struct {
 	u8 nenv;
 	BeValue constpool[];
 } BeCodeObj;
+
+__attribute__((always_inline))
+BeValue BeFromObj(const BeObj *obj)
+{
+	assert((uptr)obj % 8 == 0);
+	return ((u32)((uptr)obj & (BE_HEAP_ALIGN-1)) >> 3) | BE_TAG_OBJ;
+}
+
+__attribute__((always_inline))
+BeObj *BeToObj(const BeHeap *heap, BeValue v)
+{
+	assert((v & BE_TAG_MASK) == BE_TAG_OBJ);
+	return (BeObj *)((uptr)heap + (v << 3));
+}
 
 typedef struct {
 	BeCodeObj *code;
@@ -696,6 +713,7 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 	ssz bcoffset = sizeof(BeCodeObj) + (fs->nextconst - 1) * sizeof(BeValue);
 	ssz bcsize = (ptrdiff)fs->pc - (ptrdiff)fs->bcbase;
 	BeCodeObj *code = rpmalloc_heap_alloc(cs->heap, bcoffset + bcsize);
+	code->what = BE_OBJ_CODE;
 	code->z = bcoffset + bcsize;
 	code->maxreg = fs->maxreg;
 	code->nargs = nargs;
@@ -723,7 +741,7 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 	// 
 	// I'm not particularly proud of this.
 	PopFunctionState(cs, fs);
-	i16 ki = PushConstant(cs, (uptr)code & (BE_HEAP_ALIGN-1));
+	i16 ki = PushConstant(cs, BeFromObj((BeObj *)code));
 	EmitAD(cs, OP_MAKEFUN, name.var->r, ki);
 	for (i16 i = 0; i < fs->nenv; ++i) {
 		LocalVar *envval = fs->envvals[i];  // He's dead, Jim!
@@ -1253,7 +1271,8 @@ INSTR(I_LOADENV)
 INSTR(I_MAKEFUN)
 {
 	PROLOGUE_AD
-	BeCodeObj *code = (BeCodeObj *)((uptr)heap + constpool[d]);
+	BeCodeObj *code = (BeCodeObj *)BeToObj(heap, constpool[d]);
+	assert(code->what == BE_OBJ_CODE);
 	BeFun *f = rpmalloc_heap_alloc(heap, sizeof(BeFun) + sizeof(BeValue) * code->nenv);
 	f->code = code;
 	rbase[a] = BeFromFun(f);
@@ -1454,14 +1473,18 @@ void PrintFun(struct IoBuf *stdout, BeHeap *heap, BeCodeObj *f)
 		switch (v & BE_TAG_MASK)
 		{
 		case BE_TAG_INT:
-			// guess at whether this is an int or a function
-			if (1) {
-			//if (v & 0x7) {
-				Format(stdout, BeToInt(v), " ");
-			} else {
-				Format(stdout, "<function ", (void *)(funcs[funci++] = (BeCodeObj *)((uptr)heap + v)), "> ");
+			Format(stdout, BeToInt(v), " ");
+			break;
+		case BE_TAG_OBJ: {
+			BeObj *o = BeToObj(heap, v);
+			switch (o->what)
+			{
+			case BE_OBJ_CODE:
+				Format(stdout, "<function ", (void *)(funcs[funci++] = (BeCodeObj *)o), "> ");
+				break;
 			}
 			break;
+		}
 		}
 	}
 	Format(stdout, "\n\n");
@@ -1537,13 +1560,18 @@ void mainCRTStartup(void)
 		switch (v & BE_TAG_MASK)
 		{
 		case BE_TAG_INT:
-			// guess at whether this is an int or a function
-			if (v & 0x7) {
-				Format(&stdout, BeToInt(v), " ");
-			} else {
-				Format(&stdout, "<function ", (void *)(funcs[funci++] = (BeCodeObj *)((uptr)cs.heap + v)), "> ");
+			Format(&stdout, BeToInt(v), " ");
+			break;
+		case BE_TAG_OBJ: {
+			BeObj *o = BeToObj(cs.heap, v);
+			switch (o->what)
+			{
+			case BE_OBJ_CODE:
+				Format(&stdout, "<function ", (void *)(funcs[funci++] = (BeCodeObj *)o), "> ");
+				break;
 			}
 			break;
+		}
 		}
 	}
 	Format(&stdout, "\n\n");
