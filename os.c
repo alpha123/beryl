@@ -1,9 +1,7 @@
 #pragma once
 #include "common.h"
-#define align aligned
 #include "win32/file.h"
 #include "win32/io.h"
-#undef align
 
 typedef HANDLE OsFileHandle;
 

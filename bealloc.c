@@ -24,8 +24,7 @@
 #define RPMALLOC_CACHE_LINE_SIZE 64
 #define RPMALLOC_EXPORT __attribute__((visibility("default")))
 #define RPMALLOC_RESTRICT __restrict
-//#define RPMALLOC_ALLOCATOR __declspec(allocator)
-#define RPMALLOC_ALLOCATOR
+#define RPMALLOC_ALLOCATOR __declspec(allocator)
 #define RPMALLOC_CACHE_ALIGNED __attribute__((aligned(RPMALLOC_CACHE_LINE_SIZE)))
 #define RPMALLOC_ATTRIB_MALLOC __attribute__((__malloc__))
 #define RPMALLOC_ATTRIB_ALLOC_SIZE(size) __attribute__((alloc_size(size)))
@@ -177,7 +176,6 @@ struct BeHeapInternal *rpmalloc_get_heap_for_ptr(void *ptr);
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"
 #pragma clang diagnostic ignored "-Wunknown-pragmas"
-#define align aligned
 #pragma push_macro("__stdcall")
 #undef __stdcall
 #define __stdcall __attribute__((ms_abi))
@@ -185,7 +183,6 @@ struct BeHeapInternal *rpmalloc_get_heap_for_ptr(void *ptr);
 #include "win32/io.h"
 #include "win32/sysinfo.h"
 #pragma pop_macro("__stdcall")
-#undef align
 #pragma clang diagnostic pop
 #endif
 
