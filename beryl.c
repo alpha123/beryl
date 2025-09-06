@@ -740,11 +740,11 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 	// they won't be overwritten. ~nenv~ is sufficiently far away, too.
 	// 
 	// I'm not particularly proud of this.
-	PopFunctionState(cs, fs);
+	PopFunctionState(cs, fs);  // free ~fs~
 	i16 ki = PushConstant(cs, BeFromObj((BeObj *)code));
 	EmitAD(cs, OP_MAKEFUN, name.var->r, ki);
 	for (i16 i = 0; i < fs->nenv; ++i) {
-		LocalVar *envval = fs->envvals[i];  // He's dead, Jim!
+		LocalVar *envval = fs->envvals[i];  // access ~fs~ in spite of the fact that it has been freed
 		// is it our local or do we have to go up further?
 		if ((uptr)envval >= (uptr)cs->fs->locals && (uptr)envval < (uptr)cs->fs->locals + sizeof(cs->fs->locals)) {
 			EmitABC(cs, OP_PUTENV, name.var->r, envval->r, (u8)i);
