@@ -438,6 +438,23 @@ void EmitABC(CompilerState *cs, Opcode op, Reg a, Reg b, Reg c)
 	Emit(cs, (c << 24) | (b << 16) | (a << 8) | op);
 }
 
+Instr *EmitJ(CompilerState *cs, Opcode op, Reg a)
+{
+	assert(OPCODE_FORMAT[op] == OP_FMT_AJ && (op != OP_JUMP || a == 0));
+	Instr *j = cs->fs->pc;
+	EmitAD(cs, op, a, 0);
+	return j;
+}
+
+void PatchJ(CompilerState *cs, Instr *j, Instr *target)
+{
+	if ((ptrdiff)target - (ptrdiff)j > INT16_MAX) {
+		Raise(cs, ETOOFAR);
+	}
+	*j |= ((((ptrdiff)target - (ptrdiff)j) / ssizeof(Instr) - 1) << 16);
+
+}
+
 Reg AllocReg(CompilerState *cs)
 {
 	if (cs->fs->nextreg == 256) Raise(cs, EMAXREG);
@@ -488,7 +505,7 @@ i32 LookupLocal(CompilerState *cs, FunctionState *fs, Identifier *ident, i16 sco
 
 // value kinds higher than VRELOCATABLE can have their destination moved, for example to save a MOVE instruction when
 // assigning to a variable we can edit their destination field in-place if the opcode allows (see OP_FMT_A_IS_DST)
-typedef enum { VUNBOUND, VBOUND, VENVVAL, VFIXED, VRELOCATABLE, VTEMP, VCONST } ValueKind;
+typedef enum { VNOTAVALUE, VUNBOUND, VBOUND, VENVVAL, VFIXED, VRELOCATABLE, VTEMP, VCONST } ValueKind;
 
 typedef struct {
 	ValueKind k;
@@ -511,6 +528,8 @@ Reg ConsumeValue(CompilerState *cs, ValueDesc v)
 {
 	switch (v.k)
 	{
+	case VNOTAVALUE:
+		Raise(cs, EPARSEERROR);
 	case VFIXED:  // fallthrough
 	case VTEMP:
 		FreeReg(cs, v.r);
@@ -617,7 +636,7 @@ ValueDesc ParseBlock(CompilerState *cs, TokenType end)
 {
 	CSFlags flags = cs->flags;
 	cs->flags &= ~CS_IGNORE_NEWLINES;
-	Reg r;
+	i32 r;
 	if (cs->t.k == TCOLON) {
 		Advance(cs);
 		ValueDesc v = Expression(cs, 0);
@@ -626,14 +645,15 @@ ValueDesc ParseBlock(CompilerState *cs, TokenType end)
 		if (cs->t.k == end) Raise(cs, EPARSEERROR);
 		while (cs->t.k != end) {
 			ValueDesc v = Expression(cs, 0);
-			r = ConsumeValue(cs, v);
+			r = v.k == VNOTAVALUE ? -1 : ConsumeValue(cs, v);
 			if (cs->t.k == TNL) Advance(cs);
 			else Consume(cs, TSEMI);
 		}
 		Advance(cs);  // ~end~
 	}
 	cs->flags = flags;
-	return VTEMP(r);
+	if (r == -1) Raise(cs, EPARSEERROR);
+	return VTEMP((Reg)r);
 }
 
 ValueDesc ParseFun(CompilerState *cs, Token *_t)
@@ -772,27 +792,37 @@ ValueDesc ParseIf(CompilerState *cs, Token *_t)
 	ValueDesc cond = Expression(cs, 0);
 	Reg condr = ConsumeValue(cs, cond);
 	Consume(cs, TTHEN);
-	EmitAD(cs, OP_JUMPFALSE, condr, 0);
+	Instr *jf = EmitJ(cs, OP_JUMPFALSE, condr);
 	Reg resr = AllocReg(cs);
-	Instr *patchcond = &cs->fs->pc[-1];
 	ValueDesc iftrue = ParseBlock(cs, TELSE);
 	Consume(cs, TELSE);
 	Reg truer = ConsumeValue(cs, iftrue);
 	Relocate(cs, resr, truer, iftrue.k, &cs->fs->pc[-1]);
-	EmitAD(cs, OP_JUMP, 0, 0);
-	Instr *patchtrue = &cs->fs->pc[-1];
-	if ((ptrdiff)cs->fs->pc - (ptrdiff)patchcond > INT16_MAX) {
-		Raise(cs, ETOOFAR);
-	}
-	*patchcond |= ((((ptrdiff)cs->fs->pc - (ptrdiff)patchcond) / ssizeof(Instr) - 1) << 16);
+	Instr *jt = EmitJ(cs, OP_JUMP, 0);
+	PatchJ(cs, jf, cs->fs->pc);
 	ValueDesc iffalse = ParseBlock(cs, TEND);
 	Reg falser = ConsumeValue(cs, iffalse);
 	Relocate(cs, resr, falser, iffalse.k, &cs->fs->pc[-1]);
-	if ((ptrdiff)cs->fs->pc - (ptrdiff)patchtrue > INT16_MAX) {
-		Raise(cs, ETOOFAR);
-	}
-	*patchtrue |= ((((ptrdiff)cs->fs->pc - (ptrdiff)patchtrue) / ssizeof(Instr) - 1) << 16);
+	PatchJ(cs, jt, cs->fs->pc);
 	return (ValueDesc){.k = VFIXED, .r = resr};
+}
+
+ValueDesc ParseWhile(CompilerState *cs, Token *_t)
+{
+	// ideally we would convert this to an if followed by a do-while structure since that reduces the number of
+	// instructions dispatched by 1 per iteration. unfortunately this is not really trivial with a single pass compiler.
+	Instr *begin = cs->fs->pc;
+	ValueDesc cond = Expression(cs, 0);
+	Reg condr = ConsumeValue(cs, cond);
+	Consume(cs, TDO);
+	Instr *jf = EmitJ(cs, OP_JUMPFALSE, condr);
+	++cs->fs->scope;
+	(void)ConsumeValue(cs, ParseBlock(cs, TEND));
+	--cs->fs->scope;
+	Instr *loop = EmitJ(cs, OP_JUMP, 0);
+	PatchJ(cs, loop, begin);
+	PatchJ(cs, jf, cs->fs->pc);
+	return (ValueDesc){.k = VNOTAVALUE};
 }
 
 ValueDesc ParseNewLine(CompilerState *cs, Token *_t)
@@ -879,6 +909,7 @@ struct {
 	[TIDENT] = {.lbp = 0, .nud = ParseIdent, .led = RaiseLedError},
 	[TFUN] = {.lbp = 0, .nud = ParseFun, .led = RaiseLedError},
 	[TIF] = {.lbp = 0, .nud = ParseIf, .led = RaiseLedError},
+	[TWHILE] = {.lbp = 0, .nud = ParseWhile, .led = RaiseLedError},
 	[TLPAREN] = {.lbp = MONADIC_BP + 10, .nud = ParseParens, .led = ParseCall},
 	[TRPAREN] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
 	[TEQ] = {.lbp = 10, .nud = RaiseNudError, .led = ParseVarDecl},
@@ -1507,8 +1538,7 @@ void mainCRTStartup(void)
 		{
 		case BE_TAG_INT:
 			// guess at whether this is an int or a function
-			if (1) {
-			//if (v & 0x7) {
+			if (v & 0x7) {
 				Format(&stdout, BeToInt(v), " ");
 			} else {
 				Format(&stdout, "<function ", (void *)(funcs[funci++] = (BeCodeObj *)((uptr)cs.heap + v)), "> ");

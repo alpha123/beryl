@@ -33,6 +33,19 @@ local checks = {
 	["if 1 then: 2 else: 3"] = 2,
 	["if 0 then: 2 else: 3"] = 3,
 	["if (x = 2) - ((y = 1) + 1) then: x * 7 + y else: x * 3 + y"] = 7,
+	["(fun f(x) y = 1; while x do y := y * 2; x := x - 1; end; y; end)(10)"] = 1024,
+	[ [[
+	(fun f(x,g,h)
+	  y = 1
+	  z = 2048
+	  while g(x) - h(x) do
+	    y := y * 2
+	    z := z % 2
+	    x := x - 1
+	  end
+	  y + z
+	end)(10, fun g(x): x * 2, fun h(x): x % 2)
+	]] ] = 1026,
 }
 
 local heap = be.BeCreateHeap()
