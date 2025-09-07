@@ -745,8 +745,8 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 	EmitAD(cs, OP_MAKEFUN, name.var->r, ki);
 	for (i16 i = 0; i < fs->nenv; ++i) {
 		LocalVar *envval = fs->envvals[i];  // access ~fs~ in spite of the fact that it has been freed
-		// is it our local or do we have to go up further?
-		if ((uptr)envval >= (uptr)cs->fs->locals && (uptr)envval < (uptr)cs->fs->locals + sizeof(cs->fs->locals)) {
+		/* is it our local or do we have to go up further? */
+		if ((uptr)envval >= (uptr)cs->fs->locals) {
 			EmitABC(cs, OP_PUTENV, name.var->r, envval->r, (u8)i);
 		} else {
 			if (cs->fs->nenv == 256) {
