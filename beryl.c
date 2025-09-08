@@ -229,7 +229,7 @@ struct TypeFuncs TYPEFUNCS[];
 
 // OP_FMT_A_IS_DST is not a format, but for formats numerically higher than that the ~A~ field represents a destination
 // register
-enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_AJ, OP_FMT_A_IS_DST, OP_FMT_AC, OP_FMT_AK, OP_FMT_ABC, OP_FMT_ABK, OP_FMT_ABI2 };
+enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_AJ, OP_FMT_A_IS_DST, OP_FMT_AC, OP_FMT_AK, OP_FMT_ABC, OP_FMT_ABK };
 
 #define LIST_OPCODES(X) \
 	X(OP_HALT, OP_FMT_000) \
@@ -245,7 +245,7 @@ enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_AJ, OP_FMT_A_IS_DST, OP_FMT_AC, 
 	X(OP_MAKETUP, OP_FMT_AK) \
 	X(OP_FILL, OP_FMT_ABI) \
 	X(OP_MATCH, OP_FMT_ABK) \
-	X(OP_EXTRACT, OP_FMT_ABI2) \
+	X(OP_EXTRACT, OP_FMT_ABI) \
 	X(OP_NEG, OP_FMT_AC) \
 	X(OP_ADD, OP_FMT_ABC) \
 	X(OP_SUB, OP_FMT_ABC) \
@@ -287,8 +287,7 @@ void Disassemble(struct IoBuf *iobuf, Instr ins)
 	case OP_FMT_AJ: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\t\t",(i16)(ins >> 16)); break;
 	case OP_FMT_ABC: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\tr",(ins >> 16) & 0xff, "\tr",ins >> 24); break;
 	case OP_FMT_ABK: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\tr",(ins >> 16) & 0xff, "\tk",ins >> 24); break;
-	case OP_FMT_ABI:  // fallthrough
-	case OP_FMT_ABI2: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\tr",(ins >> 16) & 0xff, "\t#",ins >> 24); break;
+	case OP_FMT_ABI: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\tr",(ins >> 16) & 0xff, "\t#",ins >> 24); break;
 	}
 }
 
@@ -314,6 +313,11 @@ typedef struct {
 	i32 z;
 	BeValue values[];
 } BeTuple;
+
+ix BeTupleN(const BeTuple *tup)
+{
+	return (tup->z - ssizeof(BeTuple)) / ssizeof(BeValue);
+}
 
 __attribute__((always_inline))
 BeValue BeFromObj(const BeObj *obj)
@@ -490,7 +494,7 @@ void EmitAD(CompilerState *cs, Opcode op, Reg a, u16 d)
 void EmitABC(CompilerState *cs, Opcode op, Reg a, Reg b, Reg c)
 {
 	i32 fmt = OPCODE_FORMAT[op];
-	assert(fmt == OP_FMT_ABI || fmt == OP_FMT_ABC);
+	assert(fmt == OP_FMT_ABI || fmt == OP_FMT_ABC || fmt == OP_FMT_ABK);
 	Emit(cs, (c << 24) | (b << 16) | (a << 8) | op);
 }
 
@@ -563,6 +567,12 @@ i32 LookupLocal(CompilerState *cs, FunctionState *fs, Identifier *ident, i16 sco
 // assigning to a variable we can edit their destination field in-place if the opcode allows (see OP_FMT_A_IS_DST)
 typedef enum { VNOTAVALUE, VUNBOUND, VBOUND, VENVVAL, VFIXED, VPATTERN, VRELOCATABLE, VTEMP, VCONST } ValueKind;
 
+struct Pattern {
+	i16 constidx;
+	i16 nvars;
+	i16 vars[] __attribute__((counted_by(nvars)));
+};
+
 typedef struct {
 	ValueKind k;
 	union {
@@ -572,6 +582,7 @@ typedef struct {
 		};
 		i16 constidx;
 		LocalVar *var;
+		struct Pattern *pattern;
 	};
 } ValueDesc;
 
@@ -904,16 +915,28 @@ ValueDesc ParseVarDecl(CompilerState *cs, Token *_t, ValueDesc lhs)
 {
 	if (lhs.k == VBOUND) {
 		Raise(cs, EREDECL);
-	} else if (lhs.k != VUNBOUND) {
+	} else if (lhs.k != VUNBOUND && lhs.k != VPATTERN) {
 		Raise(cs, EPARSEERROR);
 	}
 	++cs->fs->nlocals;
 	ValueDesc rhs = Expression(cs, 9);
 	Reg rhs_r = ConsumeValue(cs, rhs);
-	if (rhs_r != lhs.var->r) {
-		Relocate(cs, lhs.var->r, rhs_r, rhs.k, &cs->fs->pc[-1]);
+	if (lhs.k == VUNBOUND) {
+		if (rhs_r != lhs.var->r) {
+			Relocate(cs, lhs.var->r, rhs_r, rhs.k, &cs->fs->pc[-1]);
+		}
+		return VBOUND(lhs.var);
+	} else {  /* lhs.k == VPATTERN */
+		Reg res = GetTempReg(cs);
+		struct Pattern *p = lhs.pattern;
+		assert(p->constidx < 256);
+		EmitABC(cs, OP_MATCH, res, rhs_r, (u8)p->constidx);
+		// TODO emit MOVEs if necessary (check if all vars are sequential)
+		DO(p->nvars, EmitABC(cs, OP_EXTRACT, cs->fs->locals[p->vars[i]].r, res, (u8)i))
+		if ((uptr)cs->arenadown == (uptr)p) FreeScratch(cs, p + 1);
+		return VFIXED(rhs_r);
 	}
-	return VBOUND(lhs.var);
+
 }
 
 ValueDesc ParseAssignment(CompilerState *cs, Token *_t, ValueDesc lhs)
@@ -931,17 +954,15 @@ ValueDesc ParseAssignment(CompilerState *cs, Token *_t, ValueDesc lhs)
 	Reg rhs_r = ConsumeValue(cs, rhs);
 	// need to redo variable lookup in case this variable was bound in the rhs
 	// (e.g. x := (x = 2) + 1)
-	if (lhs.k == VUNBOUND) {
-		LocalVar *var;
-		for (i16 scope = cs->fs->scope; scope >= 0; --scope) {
-			if (LookupLocal(cs, cs->fs, &lhs.var->ident, scope, &var)) {
-				lhs = VBOUND(var);
-				break;
-			}
+	LocalVar *var;
+	for (i16 scope = cs->fs->scope; scope >= 0; --scope) {
+		if (LookupLocal(cs, cs->fs, &lhs.var->ident, scope, &var)) {
+			lhs = VBOUND(var);
+			break;
 		}
-		if (lhs.k != VBOUND) {
-			Raise(cs, EUNDEFINED);
-		}
+	}
+	if (lhs.k != VBOUND) {
+		Raise(cs, EUNDEFINED);
 	}
 	if (rhs_r != lhs.var->r) {
 		Relocate(cs, lhs.var->r, rhs_r, rhs.k, &cs->fs->pc[-1]);
@@ -957,6 +978,8 @@ ValueDesc ParseTuple(CompilerState *cs, Token *_t)
 	i32 tupn = 0;
 	BeValue *values = (BeValue *)cs->arenadown - 1;
 	i16 ti = PushConstant(cs, 0);  // reserve slot, fill later
+	i16 patternvars[BE_MAX_LOCAL];
+	i16 npatternvars = 0;
 	Reg tupr;
 	do {
 		if (++tupn > 255) {
@@ -973,6 +996,8 @@ ValueDesc ParseTuple(CompilerState *cs, Token *_t)
 			}
 			state = Pattern;
 			*(BeValue *)AllocScratch(cs, sizeof(BeValue)) = BE_SLOT;
+			assert(npatternvars < BE_MAX_LOCAL);
+			patternvars[npatternvars++] = (i16)(v.var - cs->fs->locals);
 		} else {
 			if (state == Pattern) {
 				Raise(cs, EPARSEERROR);
@@ -989,6 +1014,7 @@ ValueDesc ParseTuple(CompilerState *cs, Token *_t)
 			Consume(cs, TCOMMA);
 		}
 	} while (cs->t.k != TRCURLY);
+	Consume(cs, TRCURLY);
 	cs->flags = flags;
 	ssz z = ssizeof(BeTuple) + ssizeof(BeValue) * tupn;
 	BeTuple *tup = rpmalloc_heap_alloc(cs->heap, z);
@@ -1002,8 +1028,13 @@ ValueDesc ParseTuple(CompilerState *cs, Token *_t)
 	switch (state)
 	{
 	case Const: return VCONST(ti);
-	case Pattern: return (ValueDesc){.k = VPATTERN, .constidx = ti};
 	case Fillable: return VFIXED(tupr);
+	case Pattern:
+		struct Pattern *p = AllocScratch(cs, ssizeof(struct Pattern) + ssizeof(i16) * npatternvars);
+		p->constidx = ti;
+		p->nvars = npatternvars;
+		Copy16(ssizeof(i16) * npatternvars, (u16 *)p->vars, (u16 *)patternvars);
+		return (ValueDesc){.k = VPATTERN, .pattern = p};
 	}
 }
 
@@ -1474,8 +1505,22 @@ INSTR(I_FILL)
 	PROLOGUE_ABC
 	BeTuple *tup = (BeTuple *)BeToObj(heap, rbase[a]);
 	assert(tup->what == BE_OBJ_TUPLE);  // not generated by user code, skip real type check
-	assert(c < (tup->z - ssizeof(BeTuple)) / ssizeof(BeValue));
+	assert(c < BeTupleN(tup));
 	tup->values[c] = rbase[b];  // TODO write barrier?
+	NEXT()
+}
+
+INSTR(I_MATCH)
+{
+}
+
+// TODO this instruction should go away, MATCH should put its arguments in consecutive registers
+INSTR(I_EXTRACT)
+{
+	PROLOGUE_ABC
+	BeTuple *tup = (BeTuple *)BeToObj(heap, rbase[b]);
+	assert(tup->what == BE_OBJ_TUPLE);  // not generated by user code, skip real type check
+	rbase[a] = tup->values[c];
 	NEXT()
 }
 
@@ -1541,6 +1586,8 @@ OpHandler DISPATCH_TABLE[] = {
 	[OP_JUMPFALSE] = I_JUMPFALSE,
 	[OP_MAKETUP] = I_MAKETUP,
 	[OP_FILL] = I_FILL,
+	[OP_MATCH] = I_MATCH,
+	[OP_EXTRACT] = I_EXTRACT,
 	[OP_NEG] = I_NEG_GENERIC,
 	[OP_ADD] = I_ADD_GENERIC,
 	[OP_SUB] = I_SUB_GENERIC,
@@ -1606,7 +1653,7 @@ void PrintValue(struct IoBuf *stdout, BeHeap *heap, BeValue v, BeCodeObj **funcs
 			break;
 		case BE_OBJ_TUPLE:
 			Format(stdout, " {");
-			DO((((BeTuple *)o)->z - ssizeof(BeTuple)) / ssizeof(BeValue), PrintValue(stdout, heap, ((BeTuple *)o)->values[i], funcs, funci); if(i!=$n-1)Format(stdout, ","))
+			DO(BeTupleN((BeTuple *)o), PrintValue(stdout, heap, ((BeTuple *)o)->values[i], funcs, funci); if(i!=$n-1)Format(stdout, ","))
 			Format(stdout, " }");
 			break;
 		}
