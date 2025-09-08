@@ -178,8 +178,8 @@ enum {
         BE_IMMFLOAT_CHECK_SHIFT = 30, BE_IMMFLOAT_CHECK_CONST = 0x2
 };
 
-// reserve atom 0 for the "unfilled slot" marker used for unbound variables on the lhs of a pattern matching expression
-const BeValue BE_SLOT = BE_TAG_ATOM | 0;
+// reserve atom 0 for the "unfilled hole" marker used for unbound variables on the lhs of a pattern matching expression
+const BeValue BE_HOLE = BE_TAG_ATOM | 0;
 
 _Static_assert(BE_TAG_INT == 0);
 
@@ -995,9 +995,25 @@ ValueDesc ParseTuple(CompilerState *cs, Token *_t)
 				Raise(cs, EPARSEERROR);
 			}
 			state = Pattern;
-			*(BeValue *)AllocScratch(cs, sizeof(BeValue)) = BE_SLOT;
-			assert(npatternvars < BE_MAX_LOCAL);
+			*(BeValue *)AllocScratch(cs, sizeof(BeValue)) = BE_HOLE;
+			if (npatternvars >= BE_MAX_LOCAL) Raise(cs, ETUPTOOBIG);
 			patternvars[npatternvars++] = (i16)(v.var - cs->fs->locals);
+		} else if (v.k == VPATTERN) {
+			if (state == Fillable) {
+				Raise(cs, EPARSEERROR);
+			}
+			state = Pattern;
+			struct Pattern *nested = v.pattern;
+			// flatten nested patterns by absorbing the variables they bind into ours
+			// we need to free ~nested~ right away so that all the values are contiguous
+			// stash constidx here so that we can use it after freeing
+			i16 nestedki = nested->constidx;
+			DO(nested->nvars, if(npatternvars>=BE_MAX_LOCAL)Raise(cs,ETUPTOOBIG); patternvars[npatternvars++]=nested->vars[i])
+			assert((uptr)cs->arenadown == (uptr)nested);
+			FreeScratch(cs, (u8 *)nested + sizeof(struct Pattern) + sizeof(i16) * nested->nvars);
+			*(BeValue *)AllocScratch(cs, sizeof(BeValue)) = cs->fs->constpool[nestedki];
+			assert(nestedki == cs->fs->nextconst - 1);
+			--cs->fs->nextconst;
 		} else {
 			if (state == Pattern) {
 				Raise(cs, EPARSEERROR);
@@ -1006,7 +1022,7 @@ ValueDesc ParseTuple(CompilerState *cs, Token *_t)
 				tupr = AllocReg(cs);
 				EmitAD(cs, OP_MAKETUP, tupr, ti);
 			}
-			*(BeValue *)AllocScratch(cs, sizeof(BeValue)) = BE_SLOT;
+			*(BeValue *)AllocScratch(cs, sizeof(BeValue)) = BE_HOLE;
 			Reg r = ConsumeValue(cs, v);
 			EmitABC(cs, OP_FILL, tupr, r, (Reg)(tupn - 1));
 		}
@@ -1644,6 +1660,9 @@ void PrintValue(struct IoBuf *stdout, BeHeap *heap, BeValue v, BeCodeObj **funcs
 	case BE_TAG_INT:
 		Format(stdout, " ", BeToInt(v));
 		break;
+	case BE_TAG_ATOM:
+		if (v == BE_HOLE) Format(stdout, " <hole>");
+		break;
 	case BE_TAG_OBJ: {
 		BeObj *o = BeToObj(heap, v);
 		switch (o->what)
@@ -1775,6 +1794,7 @@ void mainCRTStartup(void)
 	}
 	Format(&stdout, "rfinal: r", rfinal, ":");
 	PrintValue(&stdout, cs.heap, regfile[rfinal], funcs, &funci);
+	Format(&stdout, "\n");
 	IoBufFlush(&stdout);
 
 	BeDestroyHeap(cs.heap);
