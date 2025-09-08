@@ -10,7 +10,8 @@ typedef enum {
 	EOK,
 	EMEM,
 	EBADTOKEN, EPARSEERROR,
-	EBCTOOLONG, EMAXREG, ETOOMANYLOCALS, ETOOMANYCONST, EARGLIMITEXCEEDED, EUNDEFINED, EREDECL, ETOOFAR,
+	EUNDEFINED, EREDECL,
+	EBCTOOLONG, EMAXREG, ETOOMANYLOCALS, ETOOMANYCONST, EARGLIMITEXCEEDED, ETUPTOOBIG, ETOOFAR,
 	ETYPERR, EARGMISMATCH
 } BeError;
 
@@ -19,7 +20,7 @@ typedef enum {
 	X(TINVALID) X(TNL) \
 	X(TINT) X(TATOM) X(TIDENT) \
 	X(TDO) X(TEND) X(TFUN) X(TIF) X(TTHEN) X(TELSE) X(TELSEIF) X(TWHILE) \
-	X(TCOMMA) X(TCOLON) X(TSEMI) X(TLPAREN) X(TRPAREN) \
+	X(TCOMMA) X(TCOLON) X(TSEMI) X(TLPAREN) X(TRPAREN) X(TLBRAC) X(TRBRAC) X(TLCURLY) X(TRCURLY) \
 	X(TPLUS) X(TMINUS) X(TSTAR) X(TPERCENT) X(TEQ) X(TASSIGN) X(TEQEQ)
 
 typedef enum { LIST_TOKEN_TYPES(ENUMERATE) } TokenType;
@@ -85,6 +86,10 @@ ssz ReadToken(ssz n, const u8 s[n], Token *t)
 	case ';': YIELD(TSEMI);
 	case '(': YIELD(TLPAREN);
 	case ')': YIELD(TRPAREN);
+	case '[': YIELD(TLBRAC);
+	case ']': YIELD(TRBRAC);
+	case '{': YIELD(TLCURLY);
+	case '}': YIELD(TRCURLY);
 	case '+': YIELD(TPLUS);
 	case '-': YIELD(TMINUS);
 	case '*': YIELD(TSTAR);
@@ -173,6 +178,9 @@ enum {
         BE_IMMFLOAT_CHECK_SHIFT = 30, BE_IMMFLOAT_CHECK_CONST = 0x2
 };
 
+// reserve atom 0 for the "unfilled slot" marker used for unbound variables on the lhs of a pattern matching expression
+const BeValue BE_SLOT = BE_TAG_ATOM | 0;
+
 _Static_assert(BE_TAG_INT == 0);
 
 __attribute__((always_inline))
@@ -221,7 +229,7 @@ struct TypeFuncs TYPEFUNCS[];
 
 // OP_FMT_A_IS_DST is not a format, but for formats numerically higher than that the ~A~ field represents a destination
 // register
-enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_AJ, OP_FMT_A_IS_DST, OP_FMT_AK, OP_FMT_ABC, OP_FMT_AC };
+enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_AJ, OP_FMT_A_IS_DST, OP_FMT_AC, OP_FMT_AK, OP_FMT_ABC, OP_FMT_ABK, OP_FMT_ABI2 };
 
 #define LIST_OPCODES(X) \
 	X(OP_HALT, OP_FMT_000) \
@@ -234,6 +242,10 @@ enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_AJ, OP_FMT_A_IS_DST, OP_FMT_AK, 
 	X(OP_RET, OP_FMT_A) \
 	X(OP_JUMP, OP_FMT_AJ) \
 	X(OP_JUMPFALSE, OP_FMT_AJ) \
+	X(OP_MAKETUP, OP_FMT_AK) \
+	X(OP_FILL, OP_FMT_ABI) \
+	X(OP_MATCH, OP_FMT_ABK) \
+	X(OP_EXTRACT, OP_FMT_ABI2) \
 	X(OP_NEG, OP_FMT_AC) \
 	X(OP_ADD, OP_FMT_ABC) \
 	X(OP_SUB, OP_FMT_ABC) \
@@ -274,11 +286,13 @@ void Disassemble(struct IoBuf *iobuf, Instr ins)
 	case OP_FMT_AC: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\t\tr",ins >> 16); break;
 	case OP_FMT_AJ: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\t\t",(i16)(ins >> 16)); break;
 	case OP_FMT_ABC: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\tr",(ins >> 16) & 0xff, "\tr",ins >> 24); break;
-	case OP_FMT_ABI: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\tr",(ins >> 16) & 0xff, "\t#",ins >> 24); break;
+	case OP_FMT_ABK: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\tr",(ins >> 16) & 0xff, "\tk",ins >> 24); break;
+	case OP_FMT_ABI:  // fallthrough
+	case OP_FMT_ABI2: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\tr",(ins >> 16) & 0xff, "\t#",ins >> 24); break;
 	}
 }
 
-typedef enum { BE_OBJ_CODE } BeObjType;
+typedef enum { BE_OBJ_CODE, BE_OBJ_TUPLE, BE_OBJ_PATTERN } BeObjType;
 
 typedef struct {
 	i32 rc;
@@ -294,6 +308,12 @@ typedef struct {
 	u8 nenv;
 	BeValue constpool[];
 } BeCodeObj;
+
+typedef struct {
+	BeObj;
+	i32 z;
+	BeValue values[];
+} BeTuple;
 
 __attribute__((always_inline))
 BeValue BeFromObj(const BeObj *obj)
@@ -372,6 +392,7 @@ typedef struct {
 	const u8 *s;
 	u8 *arenabase;
 	u8 *arenanext;
+	u8 *arenadown;
 	BeHeap *heap;
 	FunctionState *fs;
 	CSFlags flags;
@@ -415,6 +436,24 @@ void PopFunctionState(CompilerState *cs, FunctionState *fs)
 {
 	cs->fs = fs->parent;
 	cs->arenanext = fs->allocbase;
+}
+
+void *AllocScratch(CompilerState *cs, ssz n)
+{
+	if (cs->arenadown - n < cs->arenanext) {
+		Raise(cs, EMEM);
+	}
+	cs->arenadown -= n;
+	return cs->arenadown;
+}
+
+// perhaps confusingly, ~to~ should be the *end* of the object getting freed (i.e., the value of ->arenadown before the
+// allocations that we want to free)
+void FreeScratch(CompilerState *cs, void *to)
+{
+	// ~to~ is the end of the allocation so check bounds accordingly
+	assert((uptr)to > (uptr)cs->arenabase && (uptr)to <= (uptr)cs->arenabase + BE_COMPILER_ARENA_Z);
+	cs->arenadown = to;
 }
 
 i16 PushConstant(CompilerState *cs, BeValue constant)
@@ -522,7 +561,7 @@ i32 LookupLocal(CompilerState *cs, FunctionState *fs, Identifier *ident, i16 sco
 
 // value kinds higher than VRELOCATABLE can have their destination moved, for example to save a MOVE instruction when
 // assigning to a variable we can edit their destination field in-place if the opcode allows (see OP_FMT_A_IS_DST)
-typedef enum { VNOTAVALUE, VUNBOUND, VBOUND, VENVVAL, VFIXED, VRELOCATABLE, VTEMP, VCONST } ValueKind;
+typedef enum { VNOTAVALUE, VUNBOUND, VBOUND, VENVVAL, VFIXED, VPATTERN, VRELOCATABLE, VTEMP, VCONST } ValueKind;
 
 typedef struct {
 	ValueKind k;
@@ -537,6 +576,7 @@ typedef struct {
 } ValueDesc;
 
 #define VTEMP(r_) ((ValueDesc){.k = VTEMP, .r = (r_)})
+#define VFIXED(r_) ((ValueDesc){.k = VFIXED, .r = (r_)})
 #define VCONST(ki) ((ValueDesc){.k = VCONST, .constidx = (ki)})
 #define VBOUND(var_) ((ValueDesc){.k = VBOUND, .var = (var_)})
 #define VENVVAL(r_,vi) ((ValueDesc){.k = VENVVAL, .r = (r_), .envidx = (vi)})
@@ -558,6 +598,7 @@ Reg ConsumeValue(CompilerState *cs, ValueDesc v)
 	}
 	case VBOUND:
 		return v.var->r;
+	case VPATTERN:  // fallthrough
 	case VUNBOUND:
 		Raise(cs, EUNDEFINED);
 	case VENVVAL:
@@ -822,7 +863,7 @@ ValueDesc ParseIf(CompilerState *cs, Token *_t)
 	Reg falser = ConsumeValue(cs, iffalse);
 	Relocate(cs, resr, falser, iffalse.k, &cs->fs->pc[-1]);
 	PatchJ(cs, jt, cs->fs->pc);
-	return (ValueDesc){.k = VFIXED, .r = resr};
+	return VFIXED(resr);
 }
 
 ValueDesc ParseWhile(CompilerState *cs, Token *_t)
@@ -908,6 +949,64 @@ ValueDesc ParseAssignment(CompilerState *cs, Token *_t, ValueDesc lhs)
 	return VBOUND(lhs.var);
 }
 
+ValueDesc ParseTuple(CompilerState *cs, Token *_t)
+{
+	enum { Const, Pattern, Fillable } state = Const;
+	i32 flags = cs->flags;
+	cs->flags |= CS_IGNORE_NEWLINES;
+	i32 tupn = 0;
+	BeValue *values = (BeValue *)cs->arenadown - 1;
+	i16 ti = PushConstant(cs, 0);  // reserve slot, fill later
+	Reg tupr;
+	do {
+		if (++tupn > 255) {
+			Raise(cs, ETUPTOOBIG);
+		}
+		ValueDesc v = Expression(cs, 0);
+		if (v.k == VCONST) {
+			*(BeValue *)AllocScratch(cs, sizeof(BeValue)) = cs->fs->constpool[v.constidx];
+			assert(v.constidx == cs->fs->nextconst - 1);
+			--cs->fs->nextconst;
+		} else if (v.k == VUNBOUND) {
+			if (state == Fillable) {
+				Raise(cs, EPARSEERROR);
+			}
+			state = Pattern;
+			*(BeValue *)AllocScratch(cs, sizeof(BeValue)) = BE_SLOT;
+		} else {
+			if (state == Pattern) {
+				Raise(cs, EPARSEERROR);
+			} else if (state != Fillable) {
+				state = Fillable;
+				tupr = AllocReg(cs);
+				EmitAD(cs, OP_MAKETUP, tupr, ti);
+			}
+			*(BeValue *)AllocScratch(cs, sizeof(BeValue)) = BE_SLOT;
+			Reg r = ConsumeValue(cs, v);
+			EmitABC(cs, OP_FILL, tupr, r, (Reg)(tupn - 1));
+		}
+		if (cs->t.k != TRCURLY) {
+			Consume(cs, TCOMMA);
+		}
+	} while (cs->t.k != TRCURLY);
+	cs->flags = flags;
+	ssz z = ssizeof(BeTuple) + ssizeof(BeValue) * tupn;
+	BeTuple *tup = rpmalloc_heap_alloc(cs->heap, z);
+	tup->what = BE_OBJ_TUPLE;
+	tup->z = (i32)z;
+	for (i32 i = 0; i < tupn; ++i) {
+		tup->values[i] = values[-i];
+	}
+	cs->fs->constpool[ti] = BeFromObj((BeObj *)tup);
+	FreeScratch(cs, values + 1);
+	switch (state)
+	{
+	case Const: return VCONST(ti);
+	case Pattern: return (ValueDesc){.k = VPATTERN, .constidx = ti};
+	case Fillable: return VFIXED(tupr);
+	}
+}
+
 ValueDesc ParseMonad(CompilerState *cs, Token *t);
 ValueDesc ParseDyad(CompilerState *cs, Token *t, ValueDesc a);
 
@@ -930,6 +1029,8 @@ struct {
 	[TWHILE] = {.lbp = 0, .nud = ParseWhile, .led = RaiseLedError},
 	[TLPAREN] = {.lbp = MONADIC_BP + 10, .nud = ParseParens, .led = ParseCall},
 	[TRPAREN] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
+	[TLCURLY] = {.lbp = 0, .nud = ParseTuple, .led = RaiseLedError},
+	[TRCURLY] = {.lbp = 0, .nud = RaiseNudError, .led = RaiseLedError},
 	[TEQ] = {.lbp = 10, .nud = RaiseNudError, .led = ParseVarDecl},
 	[TASSIGN] = {.lbp = 10, .nud = RaiseNudError, .led = ParseAssignment},
 	[TPLUS] = {.lbp = 20, .nud = RaiseNudError, .led = ParseDyad},
@@ -1356,6 +1457,28 @@ INSTR(I_JUMPFALSE)
 	}
 }
 
+INSTR(I_MAKETUP)
+{
+	PROLOGUE_AD
+	BeTuple *templ = (BeTuple *)BeToObj(heap, constpool[d]);
+	assert(templ->what == BE_OBJ_TUPLE);  // not generated by user code, skip real type check
+	BeTuple *tup = rpmalloc_heap_alloc(heap, templ->z);
+	_Static_assert(sizeof(BeObj) % 4 == 0);
+	Copy32(templ->z, (u32 *)tup, (u32 *)templ);
+	rbase[a] = BeFromObj((BeObj *)tup);
+	NEXT()
+}
+
+INSTR(I_FILL)
+{
+	PROLOGUE_ABC
+	BeTuple *tup = (BeTuple *)BeToObj(heap, rbase[a]);
+	assert(tup->what == BE_OBJ_TUPLE);  // not generated by user code, skip real type check
+	assert(c < (tup->z - ssizeof(BeTuple)) / ssizeof(BeValue));
+	tup->values[c] = rbase[b];  // TODO write barrier?
+	NEXT()
+}
+
 INSTR(I_NEG_GENERIC)
 {
 	PROLOGUE_AD
@@ -1416,6 +1539,8 @@ OpHandler DISPATCH_TABLE[] = {
 	[OP_RET] = I_RET,
 	[OP_JUMP] = I_JUMP,
 	[OP_JUMPFALSE] = I_JUMPFALSE,
+	[OP_MAKETUP] = I_MAKETUP,
+	[OP_FILL] = I_FILL,
 	[OP_NEG] = I_NEG_GENERIC,
 	[OP_ADD] = I_ADD_GENERIC,
 	[OP_SUB] = I_SUB_GENERIC,
@@ -1428,6 +1553,7 @@ BeError BeEval(BeHeap *h, ssz n, const u8 s[n], BeValue *out)
 {
 	CompilerState cs = {0};
 	cs.arenanext = cs.arenabase = VirtualAlloc(NULL, BE_COMPILER_ARENA_Z, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	cs.arenadown = cs.arenabase + BE_COMPILER_ARENA_Z;
 	cs.heap = h;
 	BeError err;
 	if ((err = Catch(&cs.exh))) {
@@ -1461,31 +1587,43 @@ BeError BeEval(BeHeap *h, ssz n, const u8 s[n], BeValue *out)
 #ifndef TEST
 #include "win32/process.h"
 #include "win32/misc.h"
+	
+void PrintFun(struct IoBuf *stdout, BeHeap *heap, BeCodeObj *f);
+
+void PrintValue(struct IoBuf *stdout, BeHeap *heap, BeValue v, BeCodeObj **funcs, ix *funci)
+{
+	switch (v & BE_TAG_MASK)
+	{
+	case BE_TAG_INT:
+		Format(stdout, " ", BeToInt(v));
+		break;
+	case BE_TAG_OBJ: {
+		BeObj *o = BeToObj(heap, v);
+		switch (o->what)
+		{
+		case BE_OBJ_CODE:
+			Format(stdout, " <function ", (void *)(funcs[(*funci)++] = (BeCodeObj *)o), ">");
+			break;
+		case BE_OBJ_TUPLE:
+			Format(stdout, " {");
+			DO((((BeTuple *)o)->z - ssizeof(BeTuple)) / ssizeof(BeValue), PrintValue(stdout, heap, ((BeTuple *)o)->values[i], funcs, funci); if(i!=$n-1)Format(stdout, ","))
+			Format(stdout, " }");
+			break;
+		}
+		break;
+	}
+	}
+}
 
 void PrintFun(struct IoBuf *stdout, BeHeap *heap, BeCodeObj *f)
 {
 	PutLine(stdout, "\nfunction ", (void *)f, ":");
 	BeCodeObj *funcs[8];
 	ix funci = 0;
-	Format(stdout, "constants: ");
+	Format(stdout, "constants:");
 	for (ix i = 0; i < ((ptrdiff)f->bc - (ptrdiff)f->constpool) / ssizeof(BeValue); ++i) {
 		BeValue v = f->constpool[i];
-		switch (v & BE_TAG_MASK)
-		{
-		case BE_TAG_INT:
-			Format(stdout, BeToInt(v), " ");
-			break;
-		case BE_TAG_OBJ: {
-			BeObj *o = BeToObj(heap, v);
-			switch (o->what)
-			{
-			case BE_OBJ_CODE:
-				Format(stdout, "<function ", (void *)(funcs[funci++] = (BeCodeObj *)o), "> ");
-				break;
-			}
-			break;
-		}
-		}
+		PrintValue(stdout, heap, v, funcs, &funci);
 	}
 	Format(stdout, "\n\n");
 	IoBufFlush(stdout);
@@ -1508,6 +1646,7 @@ void mainCRTStartup(void)
 	CompilerState cs = {0};
 	cs.fs = fs;
 	cs.arenanext = cs.arenabase = VirtualAlloc(NULL, BE_COMPILER_ARENA_Z, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	cs.arenadown = cs.arenabase + BE_COMPILER_ARENA_Z;
 	cs.heap = BeCreateHeap();
 
 	BeError err;
@@ -1554,25 +1693,10 @@ void mainCRTStartup(void)
 
 	BeCodeObj *funcs[256];
 	ix funci = 0;
-	Format(&stdout, "constants: ");
+	Format(&stdout, "constants:");
 	for (i16 i = 0; i < fs->nextconst; ++i) {
 		BeValue v = fs->constpool[i];
-		switch (v & BE_TAG_MASK)
-		{
-		case BE_TAG_INT:
-			Format(&stdout, BeToInt(v), " ");
-			break;
-		case BE_TAG_OBJ: {
-			BeObj *o = BeToObj(cs.heap, v);
-			switch (o->what)
-			{
-			case BE_OBJ_CODE:
-				Format(&stdout, "<function ", (void *)(funcs[funci++] = (BeCodeObj *)o), "> ");
-				break;
-			}
-			break;
-		}
-		}
+		PrintValue(&stdout, cs.heap, v, funcs, &funci);
 	}
 	Format(&stdout, "\n\n");
 	IoBufFlush(&stdout);
@@ -1602,7 +1726,9 @@ void mainCRTStartup(void)
 	for (i32 i = 0; i < fs->maxreg; ++i) {
 		PutLine(&stdout, "r", i, " contents: ", regfile[i]);
 	}
-	PutLine(&stdout, "rfinal: r", rfinal, ": ", regfile[rfinal]);
+	Format(&stdout, "rfinal: r", rfinal, ":");
+	PrintValue(&stdout, cs.heap, regfile[rfinal], funcs, &funci);
+	IoBufFlush(&stdout);
 
 	BeDestroyHeap(cs.heap);
 	ExitProcess(0);
