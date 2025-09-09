@@ -936,7 +936,6 @@ ValueDesc ParseVarDecl(CompilerState *cs, Token *_t, ValueDesc lhs)
 		if ((uptr)cs->arenadown == (uptr)p) FreeScratch(cs, p + 1);
 		return VFIXED(rhs_r);
 	}
-
 }
 
 ValueDesc ParseAssignment(CompilerState *cs, Token *_t, ValueDesc lhs)
@@ -1363,8 +1362,9 @@ struct TypeFuncs TYPEFUNCS[] = {
 // ~__attribute__((preserve_most/preserve_all))~. (this also rules out the pragma attempt even if it worked.)
 // 
 // so anyway, just switch the order around. the caveat here is that the ms abi can't return two registers from a
-// function, which screws up codegen considerably for runtime functions that may run the gc. this may be fixed by
-// returning (where possible) two 32-bit values packed together as a u64?
+// function, which screws up codegen considerably for runtime functions that may run the gc. you'd think we could use
+// the -freg-struct-return flag to force it to do that anyway, but that appears not to be supported on 64-bit targets.
+// the only option may be to return (where possible) two 32-bit values packed together as a u64?
 #define INSTR(op) \
 	__attribute__((preserve_none)) \
 	void op(Instr *pc, BeValue *rbase, void *next, u8 a, u16 d, BeValue *constpool, BeVMState *vm, BeHeap *heap, BeValue *env)
@@ -1530,7 +1530,7 @@ INSTR(I_MATCH)
 {
 }
 
-// TODO this instruction should go away, MATCH should put its arguments in consecutive registers
+// TODO this instruction should go away, MATCH should put newly bound variables in consecutive registers
 INSTR(I_EXTRACT)
 {
 	PROLOGUE_ABC
