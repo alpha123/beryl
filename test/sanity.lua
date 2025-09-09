@@ -46,6 +46,8 @@ local checks = {
 	  y + z
 	end)(10, fun g(x): x * 2, fun h(x): x % 2)
 	]] ] = 1026,
+	["fun f() {a,{b,c}} = {1,{2,3}}; a + b + c; end()"] = 6,
+	["fun f() {a,{2,3,{4,b}}} = {1,{2,3,{4,5}}}; a + b; end()"] = 6,
 }
 
 local heap = be.BeCreateHeap()
