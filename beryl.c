@@ -738,23 +738,43 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 	FunctionState *fs = PushFunctionState(cs);
 	Consume(cs, TLPAREN);
 	u8 nargs = 0;
-	if (cs->t.k == TIDENT) {
+	ValueDesc args[255];
+	if (cs->t.k != TRPAREN) {
 		do {
 			// we have 256 registers but the number of args is encoded in an 8-bit field in the call instruction so we
 			// only support 0-255 arguments
-			if (nargs++ == 255) {
+			if (nargs == 255) {
 				Raise(cs, EARGLIMITEXCEEDED);
 			}
-			Token paramt = cs->t;
-			Consume(cs, TIDENT);
-			ValueDesc param = ParseIdent(cs, &paramt);
-			assert(param.var->r == nargs-1);
-			if (param.k != VUNBOUND) {
+			// TODO we need some way to force idents to not search for envvals here
+			// otherwise something like ~fun f(f)~ fails to parse due to binding the second f to the first one
+			ValueDesc arg = Expression(cs, 0);
+			if (arg.k == VBOUND) {
 				Raise(cs, EREDECL);
+			} else if (arg.k != VUNBOUND && arg.k != VPATTERN) {
+				Raise(cs, EPARSEERROR);
 			}
+			args[nargs++] = arg;
 		} while (cs->t.k == TCOMMA && (Advance(cs),1));  // TODO cant have newlines between arguments… whatever for now
 	}
 	Consume(cs, TRPAREN);
+	u8 *offsets = __builtin_alloca(nargs), cumoffset = 0, anypattern = 0;
+	for (u8 i = 0; i < nargs; ++i) {
+		offsets[i] = cumoffset;
+		if (args[i].k == VPATTERN) {
+			anypattern = 1;
+			if (__builtin_add_overflow(cumoffset, (u8)args[i].pattern->nvars - 1, &cumoffset)) Raise(cs, EARGLIMITEXCEEDED);
+		}
+	}
+	if (anypattern) {
+		// emit all MATCHes consecutively and then check the flag only once at the end
+		for (ix i = nargs - 1; i >= 0; --i) {
+			if (offsets[i] != 0) EmitAD(cs, OP_MOVE, (u8)i + offsets[i], (u8)i);
+		}
+		DO(nargs,
+			if(args[i].k==VPATTERN)EmitABC(cs, OP_MATCH, (u8)i+offsets[i], (u8)i+offsets[i], (u8)args[i].pattern->constidx))
+		EmitAD(cs, OP_ORFAIL, 0, 0);
+	}
 	ValueDesc ret = ParseBlock(cs, TEND);
 	assert(ret.k == VTEMP);
 	EmitAD(cs, OP_RET, ret.r, 0);
