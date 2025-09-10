@@ -54,7 +54,10 @@ local checks = {
 	(fun f({a,{2,b,{c,d,6},7},8},e,f_,{11,12,{g,h}},i,{j})
 	  a+b+c+d+e+f_+g+h+i+j
 	end)({1,{2,3,{4,5,6},7},8},9,10,{11,12,{13,14}},15,{16})
-	]] ] = 90
+	]] ] = 90,
+	["fun f({x,1}) x+1; case({y,2}) y+2; case({z,_}) z; end({5,1})"] = 6,
+	["fun f({x,1}) x+1; case({y,2}) y+2; case({z,_}) z; end({5,2})"] = 7,
+	["fun f({x,1}) x+1; case({y,2}) y+2; case({z,_}) z; end({5,3})"] = 5,
 }
 
 local heap = be.BeCreateHeap()

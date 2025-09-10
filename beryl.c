@@ -19,9 +19,9 @@ typedef enum {
 	X(TEOF) \
 	X(TINVALID) X(TNL) \
 	X(TINT) X(TATOM) X(TIDENT) \
-	X(TDO) X(TEND) X(TFUN) X(TIF) X(TTHEN) X(TELSE) X(TELSEIF) X(TWHILE) \
 	X(TCOMMA) X(TCOLON) X(TSEMI) X(TLPAREN) X(TRPAREN) X(TLBRAC) X(TRBRAC) X(TLCURLY) X(TRCURLY) \
-	X(TPLUS) X(TMINUS) X(TSTAR) X(TPERCENT) X(TEQ) X(TASSIGN) X(TEQEQ)
+	X(TPLUS) X(TMINUS) X(TSTAR) X(TPERCENT) X(TEQ) X(TASSIGN) X(TEQEQ) \
+	X(TCASE) X(TDO) X(TELSE) X(TELSEIF) X(TEND) X(TFUN) X(TIF) X(TTHEN) X(TWHILE) X(TWITH)
 
 typedef enum { LIST_TOKEN_TYPES(ENUMERATE) } TokenType;
 
@@ -129,8 +129,12 @@ ssz ReadToken(ssz n, const u8 s[n], Token *t)
 			else if (h == 193411448 && *(u16 *)(s+start) == 'uf') t->k = TFUN;
 			break;
 		case 4:
-			if (*(u32 *)(s+start) == 'neht') t->k = TTHEN;
-			else if (*(u32 *)(s+start) == 'esle') t->k = TELSE;
+			switch (*(u32 *)(s+start))
+			{
+			case 'esac': t->k = TCASE; break;
+			case 'esle': t->k = TELSE; break;
+			case 'neht': t->k = TTHEN; break;
+			}
 			break;
 		case 5:
 			// verified there are no collisions with this hash and any 5th valid identifier character
@@ -167,6 +171,9 @@ typedef u32 BeValue;
 // 2) keep int 0, merge obj and fun and offset the heap by the obj tag so that when it's shifted into the higher bits it
 //    adds up to the actual heap base. have to adjust the allocator to be aware of this also. (offset by
 //    sizeof(BeHeapInteral) - BE_TAG_OBJ or something, since we've already backed up by the tag offset)
+// 
+// boxnums also complicate this considerably, since even if we fold funs into objs we still have at least two heap
+// allocated types.
 
 enum { BE_INT_MAX = (1<<29)-1, BE_TAG_MASK = 0xe0000000, BE_FLOAT_OFFSET = 0x20000000 };
 enum {
@@ -242,6 +249,7 @@ enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_AJ, OP_FMT_A_IS_DST, OP_FMT_AC, 
 	X(OP_RET, OP_FMT_A) \
 	X(OP_JUMP, OP_FMT_AJ) \
 	X(OP_JUMPFALSE, OP_FMT_AJ) \
+	X(OP_JUMPFAIL, OP_FMT_AJ) \
 	X(OP_MAKETUP, OP_FMT_AK) \
 	X(OP_FILL, OP_FMT_ABI) \
 	X(OP_MATCH, OP_FMT_ABK) \
@@ -701,24 +709,30 @@ ValueDesc ParseIdent(CompilerState *cs, Token *t)
 	return (ValueDesc){.k = VUNBOUND, .var = var};
 }
 
-ValueDesc ParseBlock(CompilerState *cs, TokenType end)
+// end1: usually TEND. this is a token that only ends multi-line blocks (i.e. not : blocks) and should be consumed
+// end2: this is present after either multi-line or single-line blocks and is left unconsumed
+// 
+// e.g., for functions ~end1~ is ~TEND~ and ~end2~ is ~TCASE~, or for if statements ~end1~ is ~TEND~ and ~end2~ is
+// ~TELSE~. in such cases the caller doesn't know whether the block was started by : or not, so we have to consume
+// ~TEND~ inside this function, but whether ~end2~ is present is important information.
+ValueDesc ParseBlock(CompilerState *cs, TokenType end1, TokenType end2)
 {
 	CSFlags flags = cs->flags;
 	cs->flags &= ~CS_IGNORE_NEWLINES;
-	i32 r;
+	i32 r = -1;
 	if (cs->t.k == TCOLON) {
 		Advance(cs);
 		ValueDesc v = Expression(cs, 0);
 		r = ConsumeValue(cs, v);
 	} else {
-		if (cs->t.k == end) Raise(cs, EPARSEERROR);
-		while (cs->t.k != end) {
+		while (cs->t.k != end1 && cs->t.k != end2) {
 			ValueDesc v = Expression(cs, 0);
 			r = v.k == VNOTAVALUE ? -1 : ConsumeValue(cs, v);
 			if (cs->t.k == TNL) Advance(cs);
 			else Consume(cs, TSEMI);
 		}
-		Advance(cs);  // ~end~
+		if (cs->t.k == end1) Advance(cs);
+		else if (cs->t.k != end2) Raise(cs, EPARSEERROR);
 	}
 	cs->flags = flags;
 	if (r == -1) Raise(cs, EPARSEERROR);
@@ -736,6 +750,8 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 	CSFlags flags = cs->flags;
 	cs->flags |= CS_IGNORE_NEWLINES;
 	FunctionState *fs = PushFunctionState(cs);
+	i32 firstcase = 1;
+ readcase:
 	Consume(cs, TLPAREN);
 	u8 nargs = 0;
 	ValueDesc args[255];
@@ -766,18 +782,31 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 			if (__builtin_add_overflow(cumoffset, (u8)args[i].pattern->nvars - 1, &cumoffset)) Raise(cs, EARGLIMITEXCEEDED);
 		}
 	}
+	Instr *failhandler;
 	if (anypattern) {
 		// emit all MATCHes consecutively and then check the flag only once at the end
-		for (ix i = nargs - 1; i >= 0; --i) {
+		if (firstcase) for (ix i = nargs - 1; i >= 0; --i) {
 			if (offsets[i] != 0) EmitAD(cs, OP_MOVE, (u8)i + offsets[i], (u8)i);
 		}
 		DO(nargs,
 			if(args[i].k==VPATTERN)EmitABC(cs, OP_MATCH, (u8)i+offsets[i], (u8)i+offsets[i], (u8)args[i].pattern->constidx))
 		EmitAD(cs, OP_ORFAIL, 0, 0);
+		failhandler = &cs->fs->pc[-1];
 	}
-	ValueDesc ret = ParseBlock(cs, TEND);
+	ValueDesc ret = ParseBlock(cs, TEND, TCASE);
 	assert(ret.k == VTEMP);
 	EmitAD(cs, OP_RET, ret.r, 0);
+	if (cs->t.k == TCASE) {
+		Advance(cs);
+		if (!anypattern) Raise(cs, EPARSEERROR);
+		if ((ptrdiff)cs->fs->pc - (ptrdiff)failhandler > INT16_MAX) {
+			Raise(cs, ETOOFAR);
+		}
+		*failhandler = OP_JUMPFAIL | (Instr)((((ptrdiff)cs->fs->pc - (ptrdiff)failhandler) / ssizeof(Instr) - 1) << 16);
+		firstcase = 0;
+		fs->nextreg = 0;
+		goto readcase;
+	}
 	// insert an extra instruction since the load of next_next can read over the end of the actual bytecode due to
 	// interpreter pipelining
 	EmitAD(cs, OP_HALT, 0, 0);
@@ -884,13 +913,13 @@ ValueDesc ParseIf(CompilerState *cs, Token *_t)
 	Consume(cs, TTHEN);
 	Instr *jf = EmitJ(cs, OP_JUMPFALSE, condr);
 	Reg resr = AllocReg(cs);
-	ValueDesc iftrue = ParseBlock(cs, TELSE);
+	ValueDesc iftrue = ParseBlock(cs, TELSE, TELSE);
 	Consume(cs, TELSE);
 	Reg truer = ConsumeValue(cs, iftrue);
 	Relocate(cs, resr, truer, iftrue.k, &cs->fs->pc[-1]);
 	Instr *jt = EmitJ(cs, OP_JUMP, 0);
 	PatchJ(cs, jf, cs->fs->pc);
-	ValueDesc iffalse = ParseBlock(cs, TEND);
+	ValueDesc iffalse = ParseBlock(cs, TEND, TEND);
 	Reg falser = ConsumeValue(cs, iffalse);
 	Relocate(cs, resr, falser, iffalse.k, &cs->fs->pc[-1]);
 	PatchJ(cs, jt, cs->fs->pc);
@@ -907,7 +936,7 @@ ValueDesc ParseWhile(CompilerState *cs, Token *_t)
 	Consume(cs, TDO);
 	Instr *jf = EmitJ(cs, OP_JUMPFALSE, condr);
 	++cs->fs->scope;
-	(void)ConsumeValue(cs, ParseBlock(cs, TEND));
+	(void)ConsumeValue(cs, ParseBlock(cs, TEND, TEND));
 	--cs->fs->scope;
 	Instr *loop = EmitJ(cs, OP_JUMP, 0);
 	PatchJ(cs, loop, begin);
@@ -1538,6 +1567,21 @@ INSTR(I_JUMPFALSE)
 	}
 }
 
+INSTR(I_JUMPFAIL)
+{
+	if (vm->flags & BE_MATCH_FAIL) {
+		vm->flags &= ~BE_MATCH_FAIL;
+		Instr *target = &pc[(i16)d];
+		Instr start = *target;
+		__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
+			target + 1, rbase, DISPATCH_TABLE[target[1] & 0xff], (start >> 8) & 0xff, start >> 16, constpool, vm, heap, env
+		);
+	} else {
+		PROLOGUE_AD
+		NEXT()
+	}
+}
+
 INSTR(I_MAKETUP)
 {
 	PROLOGUE_AD
@@ -1571,7 +1615,7 @@ INSTR(I_MATCH)
 	BeTuple *pattern = (BeTuple *)BeToObj(heap, constpool[c]);
 	assert(pattern->what == BE_OBJ_TUPLE);  // not generated by user code, skip real type check
 	BeValue vt = rbase[b];
-	if ((vt & BE_TAG_MASK) != BE_TAG_OBJ || BeToObj(heap, vt)->what != BE_OBJ_TUPLE) VM_Raise(ETYPERR, vm);
+	if ((vt & BE_TAG_MASK) != BE_TAG_OBJ || BeToObj(heap, vt)->what != BE_OBJ_TUPLE) goto fail;
 	BeTuple *tup = (BeTuple *)BeToObj(heap, vt);
 	if (tup->z != pattern->z) goto fail;
 	ix i = 0;
@@ -1608,6 +1652,7 @@ INSTR(I_MATCH)
 	NEXT()
  fail:
 	vm->flags |= BE_MATCH_FAIL;
+	rbase[b] = vt;  // reset tested value in case we failed after having begun to set the output registers
 	NEXT()
 }
 
@@ -1678,6 +1723,7 @@ OpHandler DISPATCH_TABLE[] = {
 	[OP_RET] = I_RET,
 	[OP_JUMP] = I_JUMP,
 	[OP_JUMPFALSE] = I_JUMPFALSE,
+	[OP_JUMPFAIL] = I_JUMPFAIL,
 	[OP_MAKETUP] = I_MAKETUP,
 	[OP_FILL] = I_FILL,
 	[OP_MATCH] = I_MATCH,
