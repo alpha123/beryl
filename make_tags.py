@@ -20,6 +20,9 @@ nonnumber = tuple(set(tags) - set(number))
 float = (tag_immfloat1, tag_immfloat2)
 nonfloat = tuple(set(tags) - set(float))
 
+heapobj = (tag_boxnumber, tag_obj)
+nonheapobj = tuple(set(tags) - set(heapobj))
+
 s = Solver()
 s.add(Distinct(tags))
 s.add([(tag & mask) == tag for tag in tags])
@@ -55,6 +58,13 @@ for a in nonfloat:
     for w in tags:
         s.add((a >> immfloat_check_shift) + (w >> immfloat_check_shift) != immfloat_check_const)
 
+heapobj_check_mask = BitVec('heapobj-check-mask', 32)
+heapobj_check_const = BitVec('heapobj-check-const', 32)
+for w in heapobj:
+    s.add((w & heapobj_check_mask) == heapobj_check_const)
+for w in nonheapobj:
+    s.add((w & heapobj_check_mask) != heapobj_check_const)
+
 if __name__ == '__main__':
     if s.check().r == 1:
         m = s.model()
@@ -67,7 +77,8 @@ enum {{
 }};
 enum {{
 \tBE_NUMBER_CHECK_SHIFT = {d(num_check_shift)}, BE_NUMBER_CHECK_CONST = {h(num_check_const)},
-\tBE_IMMFLOAT_CHECK_SHIFT = {d(immfloat_check_shift)}, BE_IMMFLOAT_CHECK_CONST = {h(immfloat_check_const)}
+\tBE_IMMFLOAT_CHECK_SHIFT = {d(immfloat_check_shift)}, BE_IMMFLOAT_CHECK_CONST = {h(immfloat_check_const)},
+\tBE_HEAPOBJ_CHECK_MASK = {h(heapobj_check_mask)}, BE_HEAPOBJ_CHECK_CONST = {h(heapobj_check_const)}
 }};""")
     else:
         print("unsat")

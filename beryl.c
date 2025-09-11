@@ -177,18 +177,49 @@ typedef u32 BeValue;
 
 enum { BE_INT_MAX = (1<<29)-1, BE_TAG_MASK = 0xe0000000, BE_FLOAT_OFFSET = 0x20000000 };
 enum {
-        BE_TAG_ATOM = 0xe0000000, BE_TAG_INT = 0x0, BE_TAG_IMMFLOAT1 = 0x40000000, BE_TAG_IMMFLOAT2 = 0x60000000,
-        BE_TAG_BOXNUM = 0x20000000, BE_TAG_FUN = 0x80000000, BE_TAG_OBJ = 0xa0000000
+	BE_TAG_ATOM = 0xe0000000, BE_TAG_INT = 0x0, BE_TAG_IMMFLOAT1 = 0x40000000, BE_TAG_IMMFLOAT2 = 0x60000000,
+	BE_TAG_BOXNUM = 0x20000000, BE_TAG_FUN = 0x80000000, BE_TAG_OBJ = 0xa0000000
 };
 enum {
-        BE_NUMBER_CHECK_SHIFT = 31, BE_NUMBER_CHECK_CONST = 0x0,
-        BE_IMMFLOAT_CHECK_SHIFT = 30, BE_IMMFLOAT_CHECK_CONST = 0x2
+	BE_NUMBER_CHECK_SHIFT = 31, BE_NUMBER_CHECK_CONST = 0x0,
+	BE_IMMFLOAT_CHECK_SHIFT = 30, BE_IMMFLOAT_CHECK_CONST = 0x2,
+	BE_HEAPOBJ_CHECK_MASK = 0x7fffffff, BE_HEAPOBJ_CHECK_CONST = 0x20000000
 };
 
 // reserve atom 0 for the "unfilled hole" marker used for unbound variables on the lhs of a pattern matching expression
 const BeValue BE_HOLE = BE_TAG_ATOM | 0;
 
 _Static_assert(BE_TAG_INT == 0);
+
+__attribute__((always_inline))
+i32 BeIsImmfloat(BeValue v)
+{
+	return (v >> BE_IMMFLOAT_CHECK_SHIFT) * 2 == BE_IMMFLOAT_CHECK_CONST;
+}
+
+__attribute__((always_inline))
+i32 BeIsImmfloat2(BeValue a, BeValue w)
+{
+	return (a >> BE_IMMFLOAT_CHECK_SHIFT) + (w >> BE_IMMFLOAT_CHECK_SHIFT) == BE_IMMFLOAT_CHECK_CONST;
+}
+
+__attribute__((always_inline))
+i32 BeIsNumber(BeValue v)
+{
+	return (v >> BE_NUMBER_CHECK_SHIFT) * 2 == BE_NUMBER_CHECK_CONST;
+}
+
+__attribute__((always_inline))
+i32 BeIsNumber2(BeValue a, BeValue w)
+{
+	return (a >> BE_NUMBER_CHECK_SHIFT) + (w >> BE_NUMBER_CHECK_SHIFT) == BE_NUMBER_CHECK_CONST;
+}
+
+__attribute__((always_inline))
+i32 BeIsHeapobj(BeValue v)
+{
+	return (v & BE_HEAPOBJ_CHECK_MASK) == BE_HEAPOBJ_CHECK_CONST;
+}
 
 __attribute__((always_inline))
 BeValue BeFromInt(i32 n)
@@ -236,7 +267,7 @@ struct TypeFuncs TYPEFUNCS[];
 
 // OP_FMT_A_IS_DST is not a format, but for formats numerically higher than that the ~A~ field represents a destination
 // register
-enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_AJ, OP_FMT_A_IS_DST, OP_FMT_AC, OP_FMT_AK, OP_FMT_ABC, OP_FMT_ABK };
+enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_AJ, OP_FMT_AK2, OP_FMT_A_IS_DST, OP_FMT_AC, OP_FMT_AK, OP_FMT_ABC, OP_FMT_ABK };
 
 #define LIST_OPCODES(X) \
 	X(OP_HALT, OP_FMT_000) \
@@ -253,6 +284,7 @@ enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_AJ, OP_FMT_A_IS_DST, OP_FMT_AC, 
 	X(OP_MAKETUP, OP_FMT_AK) \
 	X(OP_FILL, OP_FMT_ABI) \
 	X(OP_MATCH, OP_FMT_ABK) \
+	X(OP_TESTK, OP_FMT_AK2) \
 	X(OP_ORFAIL, OP_FMT_000) \
 	X(OP_NEG, OP_FMT_AC) \
 	X(OP_ADD, OP_FMT_ABC) \
@@ -290,6 +322,7 @@ void Disassemble(struct IoBuf *iobuf, Instr ins)
 	{
 	case OP_FMT_000: PutLine(iobuf, opname); break;
 	case OP_FMT_A: PutLine(iobuf, opname, pad, "r",ins >> 8); break;
+	case OP_FMT_AK2:  // fallthrough
 	case OP_FMT_AK: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\t\tk",ins >> 16); break;
 	case OP_FMT_AC: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\t\tr",ins >> 16); break;
 	case OP_FMT_AJ: PutLine(iobuf, opname, pad, "r",(ins >> 8) & 0xff, "\t\t",(i16)(ins >> 16)); break;
@@ -494,7 +527,7 @@ void EmitAD(CompilerState *cs, Opcode op, Reg a, u16 d)
 	assert(
 		(fmt == OP_FMT_000 && a == 0 && d == 0) ||
 		(fmt == OP_FMT_A && d == 0) ||
-		fmt == OP_FMT_AK || fmt == OP_FMT_AC || fmt == OP_FMT_AJ
+		fmt == OP_FMT_AK || fmt == OP_FMT_AK2 || fmt == OP_FMT_AC || fmt == OP_FMT_AJ
 	);
 	Emit(cs, (d << 16) | (a << 8) | op);
 }
@@ -767,7 +800,7 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 			ValueDesc arg = Expression(cs, 0);
 			if (arg.k == VBOUND) {
 				Raise(cs, EREDECL);
-			} else if (arg.k != VUNBOUND && arg.k != VPATTERN) {
+			} else if (arg.k != VUNBOUND && arg.k != VPATTERN && arg.k != VCONST) {
 				Raise(cs, EPARSEERROR);
 			}
 			args[nargs++] = arg;
@@ -780,6 +813,8 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 		if (args[i].k == VPATTERN) {
 			anypattern = 1;
 			if (__builtin_add_overflow(cumoffset, (u8)args[i].pattern->nvars - 1, &cumoffset)) Raise(cs, EARGLIMITEXCEEDED);
+		} else if (args[i].k == VCONST) {
+			anypattern = 1;
 		}
 	}
 	Instr *failhandler;
@@ -788,8 +823,13 @@ ValueDesc ParseFun(CompilerState *cs, Token *_t)
 		if (firstcase) for (ix i = nargs - 1; i >= 0; --i) {
 			if (offsets[i] != 0) EmitAD(cs, OP_MOVE, (u8)i + offsets[i], (u8)i);
 		}
-		DO(nargs,
-			if(args[i].k==VPATTERN)EmitABC(cs, OP_MATCH, (u8)i+offsets[i], (u8)i+offsets[i], (u8)args[i].pattern->constidx))
+		for (u8 i = 0; i < nargs; ++i) {
+			if (args[i].k == VCONST && !BeIsHeapobj(fs->constpool[args[i].constidx])) {
+				EmitAD(cs, OP_TESTK, i+offsets[i], args[i].constidx);
+			} else if (args[i].k == VPATTERN /* || args[i].k == VCONST */) {  // TODO match against non-pattern obj constants
+				EmitABC(cs, OP_MATCH, i+offsets[i], i+offsets[i], (u8)args[i].pattern->constidx);
+			}
+		}
 		EmitAD(cs, OP_ORFAIL, 0, 0);
 		failhandler = &cs->fs->pc[-1];
 	}
@@ -868,6 +908,9 @@ ValueDesc ParseCall(CompilerState *cs, Token *_t, ValueDesc fn)
 	CSFlags flags = cs->flags;
 	cs->flags |= CS_IGNORE_NEWLINES;
 	Reg fnr = ConsumeValue(cs, fn);
+	// need to keep this register alive throughout the call so it's not overwritten by its arguments
+	i32 needsfree = 0;
+	if (cs->fs->nextreg == fnr) { AllocReg(cs); needsfree = 1; }
 	u8 nargs = 0;
 	u8 args_r[256];
 	u8 args_k[256];
@@ -888,6 +931,7 @@ ValueDesc ParseCall(CompilerState *cs, Token *_t, ValueDesc fn)
 		}
 	}
 	Advance(cs);  // TRPAREN
+	if (needsfree) FreeReg(cs, fnr);
 	// set up stack frame
 	Reg base = AllocReg(cs);  // return value, pc pointer lo
 	Reg framebegin = AllocReg(cs);  // pc pointer hi
@@ -1168,8 +1212,8 @@ expr_continue:
 }
 
 #define TYPECHECK(v,t) do{if(unlikely(((v)&BE_TAG_MASK)!=(t)))Raise(cs,ETYPERR);}while(0)
-#define CHECK_NUMBER(v) do{if(unlikely(((v)>>BE_NUMBER_CHECK_SHIFT)*2!=BE_NUMBER_CHECK_CONST))Raise(cs,ETYPERR);}while(0)
-#define CHECK_NUMBER2(v1,v2) do{if(unlikely(((v1)>>BE_NUMBER_CHECK_SHIFT)+((v2)>>BE_NUMBER_CHECK_SHIFT)!=BE_NUMBER_CHECK_CONST))Raise(cs,ETYPERR);}while(0)
+#define CHECK_NUMBER(v) do{if(unlikely(!BeIsNumber((v))))Raise(cs,ETYPERR);}while(0)
+#define CHECK_NUMBER2(v1,v2) do{if(unlikely(!BeIsNumber2((v1),(v2))))Raise(cs,ETYPERR);}while(0)
 
 struct {
 	Opcode op;
@@ -1478,8 +1522,8 @@ OpHandler DISPATCH_TABLE[OP_NUMOPCODE];
 #undef CHECK_NUMBER2
 
 #define TYPECHECK(v,t) if(unlikely(((v)&BE_TAG_MASK)!=(t)))VM_Raise(ETYPERR,vm);
-#define CHECK_NUMBER(v) if(unlikely(((v)>>BE_NUMBER_CHECK_SHIFT)*2!=BE_NUMBER_CHECK_CONST))VM_Raise(ETYPERR,vm);
-#define CHECK_NUMBER2(v1,v2) if(unlikely(((v1)>>BE_NUMBER_CHECK_SHIFT)+((v2)>>BE_NUMBER_CHECK_SHIFT)!=BE_NUMBER_CHECK_CONST))VM_Raise(ETYPERR,vm);
+#define CHECK_NUMBER(v) if(unlikely(!BeIsNumber((v))))VM_Raise(ETYPERR,vm);
+#define CHECK_NUMBER2(v1,v2) if(unlikely(!BeIsNumber2((v1),(v2))))VM_Raise(ETYPERR,vm);
 
 INSTR(I_HALT)
 {
@@ -1688,6 +1732,13 @@ INSTR(I_MATCH)
 	NEXT()
 }
 
+INSTR(I_TESTK)
+{
+	PROLOGUE_AD
+	if (rbase[a] != constpool[d]) vm->flags |= BE_MATCH_FAIL;
+	NEXT()
+}
+
 INSTR(I_ORFAIL)
 {
 	PROLOGUE_AD
@@ -1759,6 +1810,7 @@ OpHandler DISPATCH_TABLE[] = {
 	[OP_MAKETUP] = I_MAKETUP,
 	[OP_FILL] = I_FILL,
 	[OP_MATCH] = I_MATCH,
+	[OP_TESTK] = I_TESTK,
 	[OP_ORFAIL] = I_ORFAIL,
 	[OP_NEG] = I_NEG_GENERIC,
 	[OP_ADD] = I_ADD_GENERIC,
