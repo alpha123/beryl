@@ -11,8 +11,8 @@ int BeEval(void *, ssize_t, const uint8_t *, uint32_t *);
 ]]
 local be = ffi.load "../beryl"
 
-local ITERATIONS = 10
-local FIBN = 30
+local ITERATIONS = 5
+local FIBN = 31
 
 local freq = ffi.new "uint64_t[1]"
 ffi.C.QueryPerformanceFrequency(freq)
@@ -73,12 +73,29 @@ end)()
 ]], ITERATIONS - 1, FIBN)
 
 local L = lj.luaL_newstate()
-local luares, luat = time(function ()
+local ljres, ljt = time(function ()
 	lj.luaL_loadstring(L, lsrc)
 	lj.lua_pcall(L, 0, 1, 0)
 	return lj.lua_tonumber(L, -1)
 end)
 lj.lua_close(L)
+
+ffi.cdef[[
+void *luaL_newstate();
+int luaL_loadstring(void *, const char *);
+int lua_pcallk(void *, int, int, int, intptr_t, void *);
+double lua_tonumberx(void *, int, void *);
+void lua_close(void *);
+]]
+local l54 = ffi.load "lua54"
+
+L = l54.luaL_newstate()
+local l54res, l54t = time(function ()
+	l54.luaL_loadstring(L, lsrc)
+	l54.lua_pcallk(L, 0, 1, 0, 0, nil)
+	return l54.lua_tonumberx(L, -1, nil)
+end)
+l54.lua_close(L)
 
 ffi.cdef[[
 void Py_SetPath(const uint16_t *);
@@ -123,7 +140,8 @@ py.Py_Finalize()
 
 print("lang", "result", "time")
 print("beryl", beres, bet)
-print("lua", luares, luat)
+print("luajit", ljres, ljt)
+print("lua54", l54res, l54t)
 print("python", pyres, pyt)
 
 os.exit(0)
