@@ -9,8 +9,7 @@ endif
 C_FLAGS := -Wall -Wextra -Wconversion -Wno-sign-conversion -Wno-multichar -Wno-microsoft-anon-tag \
   $(O_FLAGS) -march=native -nostdlib -fno-builtin \
   -fno-strict-aliasing -fstrict-flex-arrays=3 -fblocks -fms-extensions \
-  -fno-asynchronous-unwind-tables -fno-omit-frame-pointer \
-  -fmacro-backtrace-limit=1 \
+  -fno-asynchronous-unwind-tables -fmacro-backtrace-limit=1 \
   $(CFLAGS)
 
 LINK_FLAGS := -mwindows -mno-stack-arg-probe -Xlinker --stack=0x200000,0x200000 \
@@ -29,6 +28,10 @@ LIBS := -lkernel32
 .PHONY: test
 test: beryl.dll
 	cd test && luajit.exe sanity.lua
+
+.PHONY: bench
+bench: beryl.dll
+	cd test && luajit.exe bench.lua
 
 %:
 	clang $(C_FLAGS) $(LINK_FLAGS) -o $@.exe $@.c $(LIBS) $(LDFLAGS)
