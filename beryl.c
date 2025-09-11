@@ -1498,12 +1498,11 @@ struct TypeFuncs TYPEFUNCS[] = {
 // the only option may be to return (where possible) two 32-bit values packed together as a u64?
 #define INSTR(op) \
 	__attribute__((preserve_none)) \
-	void op(Instr *pc, BeValue *rbase, void *next, u8 a, u16 d, BeValue *constpool, BeVMState *vm, BeHeap *heap, BeValue *env)
+	void op(Instr *pc, BeValue *rbase, void *next, BeValue *constpool, BeValue *env, void *unused, BeVMState *vm, BeHeap *heap)
 
 #define PROLOGUE_AD \
-	Instr thisi = *pc; \
-	u8 next_a = (thisi >> 8) & 0xff; \
-	u16 next_d = thisi >> 16; \
+	u8 a = ((u8 *)pc)[-3]; \
+	u16 d = ((u16 *)pc)[-1]; \
 	Instr nexti = *++pc; \
 	OpHandler next_next = DISPATCH_TABLE[nexti & 0xff];
 
@@ -1513,7 +1512,8 @@ struct TypeFuncs TYPEFUNCS[] = {
 	u8 c = d >> 8;
 
 #define NEXT() \
-	__attribute__((musttail)) return ((OpHandler)next)(pc, rbase, next_next, next_a, next_d, constpool, vm, heap, env);
+	do{void *unused_; \
+	__attribute__((musttail)) return ((OpHandler)next)(pc, rbase, next_next, constpool, env, unused_, vm, heap);}while(0);
 #endif
 
 typedef INSTR((*OpHandler));
@@ -1527,6 +1527,8 @@ OpHandler DISPATCH_TABLE[OP_NUMOPCODE];
 #define TYPECHECK(v,t) if(unlikely(((v)&BE_TAG_MASK)!=(t)))VM_Raise(ETYPERR,vm);
 #define CHECK_NUMBER(v) if(unlikely(!BeIsNumber((v))))VM_Raise(ETYPERR,vm);
 #define CHECK_NUMBER2(v1,v2) if(unlikely(!BeIsNumber2((v1),(v2))))VM_Raise(ETYPERR,vm);
+
+#pragma clang diagnostic ignored "-Wuninitialized"
 
 INSTR(I_HALT)
 {
@@ -1579,6 +1581,8 @@ enum { STACKFRAME_SLOT_N = 8 };
 
 INSTR(I_CALL)
 {
+	u8 a = ((u8 *)pc)[-3];
+	u16 d = ((u16 *)pc)[-1];
 	u8 b = d & 0xff;
 	u8 c = d >> 8;
 	BeValue fv = rbase[a];
@@ -1590,53 +1594,63 @@ INSTR(I_CALL)
 	((void **)(rbase + b))[2] = constpool;
 	((void **)(rbase + b))[3] = env;
 	Instr start = f->code->bc[0];
+	void *unused_;
 	__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
 		f->code->bc + 1, rbase + b + STACKFRAME_SLOT_N,
-		DISPATCH_TABLE[f->code->bc[1] & 0xff], (start >> 8) & 0xff, start >> 16,
-		f->code->constpool, vm, heap, f->env
+		DISPATCH_TABLE[f->code->bc[1] & 0xff],
+		f->code->constpool, f->env, unused_, vm, heap
 	);
 }
 
 INSTR(I_RET)
 {
+	u8 a = ((u8 *)pc)[-3];
 	Instr *up_pc = ((void **)rbase)[-4];
 	BeValue *up_rbase = ((void **)rbase)[-3];
 	BeValue *up_constpool = ((void **)rbase)[-2];
 	BeValue *up_env = ((void **)rbase)[-1];
 	rbase[-STACKFRAME_SLOT_N] = rbase[a];
 	Instr start = up_pc[-1];
+	void *unused_;
 	__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
 		up_pc, up_rbase,
-		DISPATCH_TABLE[up_pc[0] & 0xff], (start >> 8) & 0xff, start >> 16,
-		up_constpool, vm, heap, up_env
+		DISPATCH_TABLE[up_pc[0] & 0xff],
+		up_constpool, up_env, unused_, vm, heap
 	);
 }
 
 INSTR(I_JUMP)
 {
+	u16 d = ((u16 *)pc)[-1];
 	Instr *target = &pc[(i16)d];
 	Instr start = *target;
+	void *unused_;
 	__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
-		target + 1, rbase, DISPATCH_TABLE[target[1] & 0xff], (start >> 8) & 0xff, start >> 16, constpool, vm, heap, env
+		target + 1, rbase, DISPATCH_TABLE[target[1] & 0xff], constpool, env, unused_, vm, heap
 	);
 }
 
 INSTR(I_JUMPFALSE)
 {
+	u8 a = ((u8 *)pc)[-3];
+	u16 d = ((u16 *)pc)[-1];
 	if (rbase[a]) {
-		PROLOGUE_AD
+		Instr nexti = *++pc;
+		OpHandler next_next = DISPATCH_TABLE[nexti & 0xff];
 		NEXT()
 	} else {
 		Instr *target = &pc[(i16)d];
 		Instr start = *target;
+		void *unused_;
 		__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
-			target + 1, rbase, DISPATCH_TABLE[target[1] & 0xff], (start >> 8) & 0xff, start >> 16, constpool, vm, heap, env
+			target + 1, rbase, DISPATCH_TABLE[target[1] & 0xff], constpool, env, unused_, vm, heap
 		);
 	}
 }
 
 INSTR(I_JUMPFAIL)
 {
+	u16 d = ((u16 *)pc)[-1];
 	if (vm->flags & BE_MATCH_FAIL) {
 		vm->flags &= ~BE_MATCH_FAIL;
 		for (ix i = 0; i < countof(vm->rollback_occupied); ++i) {
@@ -1648,11 +1662,13 @@ INSTR(I_JUMPFAIL)
 		}
 		Instr *target = &pc[(i16)d];
 		Instr start = *target;
+		void *unused_;
 		__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
-			target + 1, rbase, DISPATCH_TABLE[target[1] & 0xff], (start >> 8) & 0xff, start >> 16, constpool, vm, heap, env
+			target + 1, rbase, DISPATCH_TABLE[target[1] & 0xff], constpool, env, unused_, vm, heap
 		);
 	} else {
-		PROLOGUE_AD
+		Instr nexti = *++pc;
+		OpHandler next_next = DISPATCH_TABLE[nexti & 0xff];
 		Fill64(ssizeof(vm->rollback_occupied), vm->rollback_occupied, 0ull);
 		NEXT()
 	}
@@ -1745,6 +1761,8 @@ INSTR(I_TESTK)
 INSTR(I_ORFAIL)
 {
 	PROLOGUE_AD
+(void)a;
+(void)d;
 	if (vm->flags & BE_MATCH_FAIL) VM_Raise(EMATCHFAILURE, vm);
 	NEXT()
 }
@@ -1847,11 +1865,12 @@ BeError BeEval(BeHeap *h, ssz n, const u8 s[n], BeValue *out)
 	BeValue regfile[1024];
 	Instr start = fs->bcbase[0];
 	Instr next = fs->bcbase[1];
+	void *unused_;
 	DISPATCH_TABLE[start & 0xff](
 		// pc, rbase, next, a, d, constpool, vm, heap
 		fs->bcbase + 1, regfile,
-		DISPATCH_TABLE[next & 0xff], (start >> 8) & 0xff, start >> 16,
-		fs->constpool, &vm, cs.heap, NULL
+		DISPATCH_TABLE[next & 0xff],
+		fs->constpool, NULL, unused_, &vm, cs.heap
 	);
 	VirtualFree(cs.arenabase, 0, MEM_RELEASE);
 	*out = regfile[rfinal];
@@ -1994,11 +2013,12 @@ void mainCRTStartup(void)
 	BeValue regfile[1024];
 	Instr start = fs->bcbase[0];
 	Instr next = fs->bcbase[1];
+	void *unused_;
 	DISPATCH_TABLE[start & 0xff](
 		// pc, rbase, next, a, d, constpool, vm, heap
 		fs->bcbase + 1, regfile,
-		DISPATCH_TABLE[next & 0xff], (start >> 8) & 0xff, start >> 16,
-		fs->constpool, &vm, cs.heap, NULL
+		DISPATCH_TABLE[next & 0xff],
+		fs->constpool, NULL, unused_, &vm, cs.heap
 	);
 	for (i32 i = 0; i < fs->maxreg; ++i) {
 		PutLine(&stdout, "r", i, " contents: ", regfile[i]);
