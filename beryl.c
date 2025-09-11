@@ -939,8 +939,8 @@ ValueDesc ParseCall(CompilerState *cs, Token *_t, ValueDesc fn)
 	(void)AllocReg(cs);  // base register hi
 	(void)AllocReg(cs);  // constant pool pointer lo
 	(void)AllocReg(cs);  // constant pool pointer hi
-	(void)AllocReg(cs);  // environment pointer lo
-	(void)AllocReg(cs);  // environment pointer hi
+	//(void)AllocReg(cs);  // environment pointer lo
+	//(void)AllocReg(cs);  // environment pointer hi
 	for (u8 i = 0; i < nargs; ++i) {
 		Relocate(cs, AllocReg(cs), args_r[i], args_k[i], args_pc[i]);
 	}
@@ -1495,7 +1495,7 @@ struct TypeFuncs TYPEFUNCS[] = {
 // the only option may be to return (where possible) two 32-bit values packed together as a u64?
 #define INSTR(op) \
 	__attribute__((preserve_none)) \
-	void op(Instr *pc, BeValue *rbase, void *next, u8 a, u16 d, BeValue *constpool, BeVMState *vm, BeHeap *heap, BeValue *env)
+	void op(Instr *pc, BeValue *rbase, void *next, u8 a, u16 d, void *unused, BeVMState *vm, BeHeap *heap)
 
 #define PROLOGUE_AD \
 	Instr thisi = *pc; \
@@ -1510,7 +1510,8 @@ struct TypeFuncs TYPEFUNCS[] = {
 	u8 c = d >> 8;
 
 #define NEXT() \
-	__attribute__((musttail)) return ((OpHandler)next)(pc, rbase, next_next, next_a, next_d, constpool, vm, heap, env);
+	void *unused_; \
+	__attribute__((musttail)) return ((OpHandler)next)(pc, rbase, next_next, next_a, next_d, unused_, vm, heap);
 #endif
 
 typedef INSTR((*OpHandler));
@@ -1525,6 +1526,12 @@ OpHandler DISPATCH_TABLE[OP_NUMOPCODE];
 #define CHECK_NUMBER(v) if(unlikely(!BeIsNumber((v))))VM_Raise(ETYPERR,vm);
 #define CHECK_NUMBER2(v1,v2) if(unlikely(!BeIsNumber2((v1),(v2))))VM_Raise(ETYPERR,vm);
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wuninitialized"
+
+#define CONSTPOOL ((BeValue *)((uptr)heap + rbase[-1]))
+#define ENVP ((BeValue *)((uptr)heap + rbase[-2]))
+
 INSTR(I_HALT)
 {
 	return;
@@ -1533,21 +1540,23 @@ INSTR(I_HALT)
 INSTR(I_LOADCONST)
 {
 	PROLOGUE_AD
-	rbase[a] = constpool[d];
+	//rbase[a] = constpool[d];
+	rbase[a] = CONSTPOOL[d];
 	NEXT()
 }
 
 INSTR(I_LOADENV)
 {
 	PROLOGUE_AD
-	rbase[a] = env[d];
+	//rbase[a] = env[d];
+	rbase[a] = ENVP[d];
 	NEXT()
 }
 
 INSTR(I_MAKEFUN)
 {
 	PROLOGUE_AD
-	BeCodeObj *code = (BeCodeObj *)BeToObj(heap, constpool[d]);
+	BeCodeObj *code = (BeCodeObj *)BeToObj(heap, CONSTPOOL[d]);
 	assert(code->what == BE_OBJ_CODE);
 	BeFun *f = rpmalloc_heap_alloc(heap, sizeof(BeFun) + sizeof(BeValue) * code->nenv);
 	f->code = code;
@@ -1572,7 +1581,7 @@ INSTR(I_MOVE)
 	NEXT()
 }
 
-enum { STACKFRAME_SLOT_N = 8 };
+enum { STACKFRAME_SLOT_N = 6 };
 
 INSTR(I_CALL)
 {
@@ -1584,28 +1593,32 @@ INSTR(I_CALL)
 	if (unlikely(c != f->code->nargs)) VM_Raise(EARGMISMATCH, vm);
 	((void **)(rbase + b))[0] = pc+1;
 	((void **)(rbase + b))[1] = rbase;
-	((void **)(rbase + b))[2] = constpool;
-	((void **)(rbase + b))[3] = env;
+	//((void **)(rbase + b))[2] = constpool;
+	//((void **)(rbase + b))[3] = env;
+	rbase[b+4] = (BeValue)((uintptr_t)f->env & BE_HEAP_ALIGN-1);
+	rbase[b+5] = (BeValue)((uintptr_t)f->code->constpool & BE_HEAP_ALIGN-1);
 	Instr start = f->code->bc[0];
+	void *unused_;
 	__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
 		f->code->bc + 1, rbase + b + STACKFRAME_SLOT_N,
 		DISPATCH_TABLE[f->code->bc[1] & 0xff], (start >> 8) & 0xff, start >> 16,
-		f->code->constpool, vm, heap, f->env
+		unused_, vm, heap
 	);
 }
 
 INSTR(I_RET)
 {
-	Instr *up_pc = ((void **)rbase)[-4];
-	BeValue *up_rbase = ((void **)rbase)[-3];
-	BeValue *up_constpool = ((void **)rbase)[-2];
-	BeValue *up_env = ((void **)rbase)[-1];
+	Instr *up_pc = ((void **)rbase)[-3];
+	BeValue *up_rbase = ((void **)rbase)[-2];
+	//BeValue *up_constpool = ((void **)rbase)[-2];
+	//BeValue *up_env = ((void **)rbase)[-1];
 	rbase[-STACKFRAME_SLOT_N] = rbase[a];
 	Instr start = up_pc[-1];
+	void *unused_;
 	__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
 		up_pc, up_rbase,
 		DISPATCH_TABLE[up_pc[0] & 0xff], (start >> 8) & 0xff, start >> 16,
-		up_constpool, vm, heap, up_env
+		unused_, vm, heap
 	);
 }
 
@@ -1613,8 +1626,9 @@ INSTR(I_JUMP)
 {
 	Instr *target = &pc[(i16)d];
 	Instr start = *target;
+	void *unused_;
 	__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
-		target + 1, rbase, DISPATCH_TABLE[target[1] & 0xff], (start >> 8) & 0xff, start >> 16, constpool, vm, heap, env
+		target + 1, rbase, DISPATCH_TABLE[target[1] & 0xff], (start >> 8) & 0xff, start >> 16, unused_, vm, heap
 	);
 }
 
@@ -1626,8 +1640,9 @@ INSTR(I_JUMPFALSE)
 	} else {
 		Instr *target = &pc[(i16)d];
 		Instr start = *target;
+		void *unused_;
 		__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
-			target + 1, rbase, DISPATCH_TABLE[target[1] & 0xff], (start >> 8) & 0xff, start >> 16, constpool, vm, heap, env
+			target + 1, rbase, DISPATCH_TABLE[target[1] & 0xff], (start >> 8) & 0xff, start >> 16, unused_, vm, heap
 		);
 	}
 }
@@ -1645,8 +1660,9 @@ INSTR(I_JUMPFAIL)
 		}
 		Instr *target = &pc[(i16)d];
 		Instr start = *target;
+		void *unused_;
 		__attribute__((musttail)) return DISPATCH_TABLE[start & 0xff](
-			target + 1, rbase, DISPATCH_TABLE[target[1] & 0xff], (start >> 8) & 0xff, start >> 16, constpool, vm, heap, env
+			target + 1, rbase, DISPATCH_TABLE[target[1] & 0xff], (start >> 8) & 0xff, start >> 16, unused_, vm, heap
 		);
 	} else {
 		PROLOGUE_AD
@@ -1658,7 +1674,7 @@ INSTR(I_JUMPFAIL)
 INSTR(I_MAKETUP)
 {
 	PROLOGUE_AD
-	BeTuple *templ = (BeTuple *)BeToObj(heap, constpool[d]);
+	BeTuple *templ = (BeTuple *)BeToObj(heap, CONSTPOOL[d]);
 	assert(templ->what == BE_OBJ_TUPLE);  // not generated by user code, skip real type check
 	BeTuple *tup = rpmalloc_heap_alloc(heap, templ->z);
 	_Static_assert(sizeof(BeObj) % 4 == 0);
@@ -1685,7 +1701,7 @@ INSTR(I_MATCH)
 	BeTuple *patternstack[256];
 	BeTuple *tupstack[256];
 	ix depth = 0;
-	BeTuple *pattern = (BeTuple *)BeToObj(heap, constpool[c]);
+	BeTuple *pattern = (BeTuple *)BeToObj(heap, CONSTPOOL[c]);
 	assert(pattern->what == BE_OBJ_TUPLE);  // not generated by user code, skip real type check
 	BeValue vt = rbase[b];
 	// save tested value in case we fail after beginning to set registers or a later match fails and we need to rollback
@@ -1726,7 +1742,7 @@ INSTR(I_MATCH)
 		tup = tupstack[depth];
 		goto loop;
 	}
-	NEXT()
+	{NEXT()}
  fail:
 	vm->flags |= BE_MATCH_FAIL;
 	NEXT()
@@ -1735,7 +1751,7 @@ INSTR(I_MATCH)
 INSTR(I_TESTK)
 {
 	PROLOGUE_AD
-	if (rbase[a] != constpool[d]) vm->flags |= BE_MATCH_FAIL;
+	if (rbase[a] != CONSTPOOL[d]) vm->flags |= BE_MATCH_FAIL;
 	NEXT()
 }
 
@@ -1795,6 +1811,8 @@ INSTR(I_DIV_GENERIC)
 	NEXT()
 }
 
+#pragma clang diagnostic pop
+
 OpHandler DISPATCH_TABLE[] = {
 	[OP_HALT] = I_HALT,
 	[OP_LOADCONST] = I_LOADCONST,
@@ -1844,14 +1862,28 @@ BeError BeEval(BeHeap *h, ssz n, const u8 s[n], BeValue *out)
 	BeValue regfile[1024];
 	Instr start = fs->bcbase[0];
 	Instr next = fs->bcbase[1];
+	ssz bcoffset = sizeof(BeCodeObj) + (fs->nextconst - 1) * sizeof(BeValue);
+	ssz bcsize = (ptrdiff)fs->pc - (ptrdiff)fs->bcbase;
+	BeCodeObj *code = rpmalloc_heap_alloc(cs.heap, bcoffset + bcsize);
+	code->what = BE_OBJ_CODE;
+	code->z = bcoffset + bcsize;
+	code->maxreg = fs->maxreg;
+	code->nargs = 0;
+	code->nenv = (u8)fs->nenv;
+	code->bc = (Instr *)((u8 *)code + bcoffset);
+	Copy32(bcsize, code->bc, fs->bcbase);
+	Copy32(fs->nextconst * sizeof(BeValue), code->constpool, fs->constpool);
+	regfile[0] = 0;
+	regfile[1] = (BeValue)((uptr)code->constpool & BE_HEAP_ALIGN-1);
+	void *unused_ = NULL;
 	DISPATCH_TABLE[start & 0xff](
 		// pc, rbase, next, a, d, constpool, vm, heap
-		fs->bcbase + 1, regfile,
+		fs->bcbase + 1, regfile + 2,
 		DISPATCH_TABLE[next & 0xff], (start >> 8) & 0xff, start >> 16,
-		fs->constpool, &vm, cs.heap, NULL
+		unused_, &vm, cs.heap
 	);
 	VirtualFree(cs.arenabase, 0, MEM_RELEASE);
-	*out = regfile[rfinal];
+	*out = regfile[rfinal + 2];
 	return 0;
 }
 
@@ -1915,13 +1947,12 @@ void mainCRTStartup(void)
 
 	u8 inb[512] = {0};
 
-	u8 fsbuf[sizeof(FunctionState) + sizeof(Instr) * 512] = {0};
-	FunctionState *fs = (FunctionState *)fsbuf;
+		//u8 fsbuf[sizeof(FunctionState) + sizeof(Instr) * 512] = {0};
 	CompilerState cs = {0};
-	cs.fs = fs;
 	cs.arenanext = cs.arenabase = VirtualAlloc(NULL, BE_COMPILER_ARENA_Z, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 	cs.arenadown = cs.arenabase + BE_COMPILER_ARENA_Z;
 	cs.heap = BeCreateHeap();
+	FunctionState *fs = PushFunctionState(&cs);
 
 	BeError err;
 	if ((err = Catch(&cs.exh))) {
@@ -1988,20 +2019,34 @@ void mainCRTStartup(void)
 		ExitProcess(1);
 		return;
 	}
+	ssz bcoffset = sizeof(BeCodeObj) + (fs->nextconst - 1) * sizeof(BeValue);
+	ssz bcsize = (ptrdiff)fs->pc - (ptrdiff)fs->bcbase;
+	BeCodeObj *code = rpmalloc_heap_alloc(cs.heap, bcoffset + bcsize);
+	code->what = BE_OBJ_CODE;
+	code->z = bcoffset + bcsize;
+	code->maxreg = fs->maxreg;
+	code->nargs = 0;
+	code->nenv = (u8)fs->nenv;
+	code->bc = (Instr *)((u8 *)code + bcoffset);
+	Copy32(bcsize, code->bc, fs->bcbase);
+	Copy32(fs->nextconst * sizeof(BeValue), code->constpool, fs->constpool);
 	BeValue regfile[1024];
-	Instr start = fs->bcbase[0];
-	Instr next = fs->bcbase[1];
+	Instr start = code->bc[0];
+	Instr next = code->bc[1];
+				void *unused_ = NULL;
+				regfile[0] = 0;
+				regfile[1] = (BeValue)((uptr)code->constpool & BE_HEAP_ALIGN-1);
 	DISPATCH_TABLE[start & 0xff](
 		// pc, rbase, next, a, d, constpool, vm, heap
-		fs->bcbase + 1, regfile,
+		fs->bcbase + 1, regfile + 2,
 		DISPATCH_TABLE[next & 0xff], (start >> 8) & 0xff, start >> 16,
-		fs->constpool, &vm, cs.heap, NULL
+		unused_, &vm, cs.heap
 	);
 	for (i32 i = 0; i < fs->maxreg; ++i) {
-		PutLine(&stdout, "r", i, " contents: ", regfile[i]);
+		PutLine(&stdout, "r", i, " contents: ", regfile[i+2]);
 	}
 	Format(&stdout, "rfinal: r", rfinal, ":");
-	PrintValue(&stdout, cs.heap, regfile[rfinal], funcs, &funci);
+	PrintValue(&stdout, cs.heap, regfile[rfinal+2], funcs, &funci);
 	Format(&stdout, "\n");
 	IoBufFlush(&stdout);
 
