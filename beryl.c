@@ -1480,6 +1480,9 @@ struct TypeFuncs TYPEFUNCS[] = {
 // 
 // disadvantages:
 //   - requires an extra load when loading constants/envvals
+//
+// 2025-09-11: tested the above in branch constpool-env-as-implicit-params-not-interp-state. it appears to give a very
+// small speedup in the recursive fibonacci benchmark (very function call heavy). needs more real benchmarks.
 #if defined(_WIN32)
 // you'd think we could just compile with -mabi=sysv, but apparently the -mabi= option isn't supported on the
 // x86_64-w64-windows-gnu target.
