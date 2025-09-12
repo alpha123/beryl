@@ -288,7 +288,9 @@ enum { OP_FMT_000, OP_FMT_A, OP_FMT_ABI, OP_FMT_AJ, OP_FMT_AK2, OP_FMT_A_IS_DST,
 	X(OP_ORFAIL, OP_FMT_000) \
 	X(OP_NEG, OP_FMT_AC) \
 	X(OP_ADD, OP_FMT_ABC) \
+	X(OP_ADDI, OP_FMT_ABK) \
 	X(OP_SUB, OP_FMT_ABC) \
+	X(OP_SUBI, OP_FMT_ABK) \
 	X(OP_MUL, OP_FMT_ABC) \
 	X(OP_DIV, OP_FMT_ABC)
 
@@ -1241,10 +1243,12 @@ ValueDesc ParseMonad(CompilerState *cs, Token *t)
 
 struct {
 	Opcode op;
+	Opcode immop;
 	BeValue (^eval)(CompilerState *, BeValue, BeValue);
 } DYADIC_OPS[] = {
 	[TPLUS] = {
 		.op = OP_ADD,
+		.immop = OP_ADDI,
 		.eval = ^(CompilerState *cs, BeValue a, BeValue w) {
 			CHECK_NUMBER2(a,w);
 			return TYPEFUNCS[a >> 29].Add(cs->heap, a, w);
@@ -1252,6 +1256,7 @@ struct {
 	},
 	[TMINUS] = {
 		.op = OP_SUB,
+		.immop = OP_SUBI,
 		.eval = ^(CompilerState *cs, BeValue a, BeValue w) {
 			CHECK_NUMBER2(a,w);
 			return TYPEFUNCS[a >> 29].Sub(cs->heap, a, w);
@@ -1282,10 +1287,17 @@ ValueDesc ParseDyad(CompilerState *cs, Token *t, ValueDesc a)
 		--cs->fs->nextconst;
 		return VCONST(a.constidx);
 	}
-	Reg rw = ConsumeValue(cs, w);
-	Reg ra = ConsumeValue(cs, a);
-	Reg rd = AllocReg(cs);
-	EmitABC(cs, DYADIC_OPS[t->k].op, rd, ra, rw);
+	Reg rd;
+	if (w.k == VCONST && cs->fs->constpool[w.constidx] >= 0 && cs->fs->constpool[w.constidx] < 256 && DYADIC_OPS[t->k].immop != 0) {
+		Reg ra = ConsumeValue(cs, a);
+		rd = AllocReg(cs);
+		EmitABC(cs, DYADIC_OPS[t->k].immop, rd, ra, (u8)cs->fs->constpool[w.constidx]);
+	} else {
+		Reg rw = ConsumeValue(cs, w);
+		Reg ra = ConsumeValue(cs, a);
+		rd = AllocReg(cs);
+		EmitABC(cs, DYADIC_OPS[t->k].op, rd, ra, rw);
+	}
 	return VTEMP(rd);
 }
 
@@ -1768,6 +1780,15 @@ INSTR(I_ADD_GENERIC)
 	NEXT()
 }
 
+INSTR(I_ADD_VI)
+{
+	PROLOGUE_ABC
+	BeValue va = rbase[b];
+	CHECK_NUMBER(va)
+	rbase[a] = va + c;
+	NEXT()
+}
+
 INSTR(I_SUB_GENERIC)
 {
 	PROLOGUE_ABC
@@ -1775,6 +1796,15 @@ INSTR(I_SUB_GENERIC)
 	BeValue vw = rbase[c];
 	CHECK_NUMBER2(va,vw)
 	rbase[a] = TYPEFUNCS[va >> 29].Sub(heap, va, vw);
+	NEXT()
+}
+
+INSTR(I_SUB_VI)
+{
+	PROLOGUE_ABC
+	BeValue va = rbase[b];
+	CHECK_NUMBER(va)
+	rbase[a] = va - c;
 	NEXT()
 }
 
@@ -1817,7 +1847,9 @@ OpHandler DISPATCH_TABLE[] = {
 	[OP_ORFAIL] = I_ORFAIL,
 	[OP_NEG] = I_NEG_GENERIC,
 	[OP_ADD] = I_ADD_GENERIC,
+	[OP_ADDI] = I_ADD_VI,
 	[OP_SUB] = I_SUB_GENERIC,
+	[OP_SUBI] = I_SUB_VI,
 	[OP_MUL] = I_MUL_GENERIC,
 	[OP_DIV] = I_DIV_GENERIC,
 };
