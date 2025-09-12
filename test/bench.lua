@@ -61,8 +61,9 @@ local lj = ffi.load "lua51"
 local lsrc = string.format([[
 return (function ()
 	local function fib(n)
-		if n == 1 or n == 2 then return 1 end
-		return fib(n - 1) + fib(n - 2)
+		if n == 1 then return 1
+		elseif n == 2 then return 1
+		else return fib(n - 1) + fib(n - 2) end
 	end
 	local res = 0
 	for i = 0,%d do
@@ -97,6 +98,7 @@ local l54res, l54t = time(function ()
 end)
 l54.lua_close(L)
 
+if 0 then
 ffi.cdef[[
 void Py_SetPath(const uint16_t *);
 uint16_t *Py_DecodeLocale(const char *, size_t *);
@@ -137,6 +139,7 @@ local pyres, pyt = time(function ()
 	return py.PyLong_AsLong(py.PyDict_GetItemString(pylocals, "result"))
 end)
 py.Py_Finalize()
+end
 
 print("lang", "result", "time")
 print("beryl", beres, bet)
