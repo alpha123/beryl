@@ -2,7 +2,7 @@ O_FLAGS := -O0 -g3 -gcodeview -fno-omit-frame-pointer -fsanitize-trap=undefined,
 Wl_FLAGS := -Wl,--pdb=beryl.pdb
 
 ifeq ($(RELEASE), true)
-	O_FLAGS := -Os
+	O_FLAGS := -Os -DNDEBUG
 	Wl_FLAGS :=
 endif
 
