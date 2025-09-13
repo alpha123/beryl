@@ -60,6 +60,29 @@ local checks = {
 	["fun f({x,1}) x+1; case({y,2}) y+2; case({z,_}) z; end({5,3})"] = 5,
 	["(fun f({1,x},{y,4},{5,z,7}): x+y+z case({1,a},{b,4},{5,c,10}): a*b*c case(_,__,___): -1)({1,2},{3,4},{5,6,10})"] = 36,
 	["(fun f(1): 1 case(2): 1 case(n): f(n-1) + f(n-2))(8)"] = 21,
+	[ [[
+	(fun outer()
+	  fun Z(le)
+	    fun a(f): le(fun n(x): f(f)(x))
+	    a(a)
+	  end
+	  fun F(f)
+	    fun y(0): 1 case(n): n * f(n - 1)
+	  end
+	  fat = Z(F)
+	  s = 0
+	  j = 0
+	  while 5 - j do
+	    i = 1
+	    while 12 - i do
+	      s := s + fat(i)
+	      i := i + 1
+	    end
+	    j := j + 1
+	  end
+	  s
+	end)()
+	]] ] = 219773565,
 }
 
 local heap = be.BeCreateHeap()
